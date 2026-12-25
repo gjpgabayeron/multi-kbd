@@ -1,0 +1,23 @@
+[package]
+name = "multikbd-windows"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+description = "MultiKbd Windows platform adapters: Raw Input keyboards and ViGEmBus virtual controllers (Windows only)"
+license = "LicenseRef-AllRightsReserved"
+
+# Phase 1: only the spike examples consume these yet; the library adapters
+# land in Phase 3, when they move back to [dependencies].
+[target.'cfg(windows)'.dev-dependencies]
+vigem-client = "=0.1.4"
+windows = { version = "=0.101.0", features = [
+    "Win32_Foundation",
+    # Required: RegisterClassW/WNDCLASSW are gated behind Gdi in windows 0.101.
+    "Win32_Graphics_Gdi",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_WindowsAndMessaging",
+] }

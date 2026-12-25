@@ -2,15 +2,15 @@
 
 ## Project & stack
 
-- MultiKbd v1: a Windows-only Rust application turning one or more Physical Keyboards into up to four virtual Xbox 360 controllers via ViGEmBus, for local multiplayer in controller-supported games. Frontend is GPUI (pre-1.0, exact version pinned in Phase 1).
+- MultiKbd v1: a Windows-only Rust application turning one or more Physical Keyboards into up to four virtual Xbox 360 controllers via ViGEmBus, for local multiplayer in controller-supported games. Frontend is GPUI (pre-1.0, exact version pinned in `crates/multikbd-app/Cargo.toml`; the crates.io split also needs `gpui_platform` at the same pin).
 - Governing records: `docs/implementation-plan.md` (phases, tasks, gates), `GLOSSARY.md` (domain terms — use them exactly), `docs/adr/` (ADR-0001 GPUI pinned, ADR-0002 Windows/Xbox 360/ViGEmBus, ADR-0003 Raw Input observer-only). Do not silently diverge from these; amend the record first.
-- Proposed crate layout (unconfirmed until T014 in the plan): `crates/multikbd-core/` (pure Rust domain, no GPUI/Windows deps), `crates/multikbd-windows/` (Raw Input + ViGEmBus), `crates/multikbd-app/` (GPUI binary).
-- Version sources of truth: `rust-toolchain.toml` (stable pin), `Cargo.toml`/`Cargo.lock` once the Phase 1 workspace exists. Name the file, do not restate version literals that will drift.
-- Personal-use project: no `LICENSE` (all rights reserved — recorded gap, revisit before any public release). No git remote yet.
+- Crate layout (confirmed at T014, 2026-12-25): `crates/multikbd-core/` (pure Rust domain, no GPUI/Windows deps), `crates/multikbd-windows/` (Raw Input + ViGEmBus), `crates/multikbd-app/` (GPUI binary).
+- Version sources of truth: `rust-toolchain.toml` (exact toolchain pin, derived — see its comment), the crate `Cargo.toml` files / `Cargo.lock`. Name the file, do not restate version literals that will drift. GPUI's minimum rustc is derived and recorded in the plan Progress (T014) and enforced fail-fast via `workspace.package.rust-version` in the root `Cargo.toml` — recheck that minimum when the toolchain or GPUI version moves.
+- Personal-use project: no `LICENSE` (all rights reserved — recorded gap, revisit before any public release). Remote `origin` is `github.com/gjpgabayeron/multi-kbd`; development is trunk-based on `main`.
 
 ## Commands
 
-No Cargo workspace exists yet (Phase 0 scaffold only). The commands below are the planned gates from `docs/implementation-plan.md`; they are **pending Phase 1 verification** (T014) and must not be claimed as run or passing until the workspace exists and they have actually run:
+The workspace exists (Phase 1, T014). These gates were run and passed on 2026-12-25 (`cargo test` runs 0 tests until Phase 2 adds the core suite); claim them only after actually running them:
 
 ```bash
 cargo fmt --all --check                                   # format check (CI form)
@@ -20,7 +20,7 @@ cargo build --release                                     # release build
 cog check                                                 # Conventional Commits check
 ```
 
-CI (`.github/workflows/rust.yml`, GitHub Actions on `windows-latest`) mirrors the cargo commands above. If a command here and the workflow ever disagree, fix the doc — CI must mirror locally verified commands.
+CI (`.github/workflows/rust.yml`, GitHub Actions on `windows-latest`) mirrors the cargo commands above. `cog check` is a local-only gate for now: it is not wired into CI (no verified fast install route checked yet; the deferral is recorded in the plan Progress). If a command here and the workflow ever disagree, fix the doc — CI must mirror locally verified commands.
 
 ## Working rules
 
@@ -51,6 +51,6 @@ CI (`.github/workflows/rust.yml`, GitHub Actions on `windows-latest`) mirrors th
 
 ## Verification & handoff
 
-- Verify in order: format check → lint → tests → build (Phase 0: Cargo gates reported as not run — no workspace yet; verification lands at T014).
+- Verify in order: format check → lint → tests → build (all four run and passing since the Phase 1 workspace landed at T014).
 - "Done" for v1 means the acceptance gates in the plan passed in the named game (2XKO) with dated evidence — not merely that code was written.
 - Hand off with: files changed, gates run with results, anything not run or pre-existing, and — when not committing — one suggested commit title matching Conventional Commits (e.g. `chore: initial project setup`).

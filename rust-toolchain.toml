@@ -1,4 +1,12 @@
 [toolchain]
-channel = "stable"
+# Exact pin (not floating "stable"): the pinned GPUI crates declare no
+# rust-version, so the floor is derived as the max std-stabilization
+# version their code uses — slice_as_array (1.93) and trim_prefix_suffix
+# in gpui-macros (1.100) — verified by a full GPUI build on 1.100.0
+# (2026-12-25). The exact pin makes rustup install this toolchain for
+# every contributor and CI run, instead of failing when an image's
+# "stable" lags. Bump deliberately: re-verify GPUI builds, then update
+# workspace.package.rust-version in lockstep.
+channel = "1.100.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]

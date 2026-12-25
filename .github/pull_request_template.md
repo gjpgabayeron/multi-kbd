@@ -13,9 +13,6 @@
 
 ## Verification
 
-<!-- Cargo gates are pending Phase 1 workspace verification (plan T014);
-     until the workspace exists, mark items N/A with a note instead. -->
-
 - [ ] `cargo fmt --all --check` passes
 - [ ] `cargo clippy --all-targets --all-features -- -D warnings` passes
 - [ ] `cargo test` passes

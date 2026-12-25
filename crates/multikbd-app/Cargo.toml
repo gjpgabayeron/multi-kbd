@@ -1,0 +1,12 @@
+[package]
+name = "multikbd-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+description = "MultiKbd GPUI application"
+license = "LicenseRef-AllRightsReserved"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
