@@ -1,0 +1,178 @@
+# MultiKbd v1 implementation plan
+
+Status: active
+Date: 2026-12-25
+Dialect: GitHub Flavored Markdown (tables and task lists)
+Sources: [Glossary](../GLOSSARY.md), [ADR-0001 GPUI](adr/0001-gpui-frontend-pinned-pre1.md), [ADR-0002 Windows/Xbox 360/ViGEmBus](adr/0002-windows-only-xbox360-vigem.md), [ADR-0003 Raw Input observer-only](adr/0003-rawinput-observer-only-v1.md)
+
+## Objective
+
+Deliver MultiKbd v1: a Windows-only Rust application that turns one or more physical keyboards into up to four virtual Xbox 360 controllers for local multiplayer in controller-supported games, as agreed in the design session recorded by the glossary and ADRs above. "Done" means the verification gates in this plan ran and passed in a real named game — not merely that code was written.
+
+## Scope and non-scope
+
+- In scope: project scaffold (operations baseline only, first step once this plan is accepted); GPUI frontend; distinct Physical Keyboard handling (multiple keyboards, and one keyboard split across Slots); linked reusable Presets; global Emulation Start/Stop; virtual Xbox 360 controllers via ViGEmBus; JSON persistence; plain-language error handling.
+- Non-scope (post-v1, each gets its own future plan): keyboard blocking via a kernel driver ([ADR-0003](adr/0003-rawinput-observer-only-v1.md)); games library, CLI autostart, auto-close; tray icon and global emergency hotkey; live input monitor and built-in controller tester; importing the reference `splitter_presets.xml`; macros, turbo, chords, multi-key bindings; partial/custom axis values and analog trigger values; non-Xbox pad types; per-Slot Emulation; public release, installer, driver bundling, code signing, final product naming.
+
+## Approach summary
+
+Once this plan is accepted, lay the operations scaffold first (following the `init-scaffold` skill as reference: git/ignore/editor rules, editor format-on-save, toolchain pin, agent rules, branching, CI), generating no application code and making no framework or layout choices. Then spike the riskiest unknowns (GPUI on Windows, ViGEmBus in Rust, Raw Input per-keyboard identity and background receipt), then build a pure-Rust domain core (Slots, Presets, Input Assignments, routing, validation, persistence) with no GPUI or Windows dependencies, then thin Windows platform adapters behind core-defined traits, then the Emulation engine, then the GPUI interface, then acceptance in a real game. This plan does not re-decide the design; the glossary and ADRs govern, and conflicts are resolved by amending those records, not by silently diverging in code.
+
+Proposed (not yet confirmed) layout, to be confirmed or adjusted by T014 before Phase 2 starts:
+
+- `Cargo.toml` — workspace root
+- `crates/multikbd-core/` — domain model, validation, persistence, platform traits, Emulation engine, tests
+- `crates/multikbd-windows/` — Raw Input and ViGEmBus implementations (Windows only)
+- `crates/multikbd-app/` — GPUI binary and views
+
+## Phases and tasks
+
+### Phase 0: Project scaffold (operations baseline)
+
+Entry criteria: this plan reviewed by the user and set to `active`; user gives the go-ahead to implement (implementation was explicitly deferred on 2026-12-25). Reference: the `init-scaffold` skill — this phase adds only the repository operations baseline; it creates no application code and chooses no framework architecture or crate layout.
+Exit criteria: Step-0 detection and the user-confirmed decisions below are recorded in Progress; baseline files exist or are recorded as explicit gaps; `git status` shows only explicitly staged scaffold paths, with a first commit offered (explicit opt-in only, never push); Cargo gates are recorded as not yet run (no workspace exists yet) with verification carried into the Phase 1 exit criteria.
+
+- [ ] T001 Record Step-0 detection (git state/branch/remote, existing baseline/editor/agent/license/toolchain files, installed rustc/cargo) — `docs/implementation-plan.md` (Progress section)
+- [ ] T002 Confirm the CI provider before any workflow is written (GitHub Actions assumed only on confirmation or a GitHub remote; if unconfirmed, record the gap and skip provider-specific tasks T008/T009) — `docs/implementation-plan.md` (Progress section) (depends: T001)
+- [ ] T003 Record commit-convention and license decisions (offer Cocogitto for Rust-only Conventional Commits, disclosing the `cargo install` and installing only on explicit confirmation; create no `LICENSE` while there is no public intent — v1 is personal use — and record the all-rights-reserved gap) — `docs/implementation-plan.md` (Progress section) (depends: T001)
+- [ ] T004 Preserve the existing git repository and its actual default branch (initialise only if detection finds none; never rename branches), and merge Rust `.gitignore`, `.editorconfig`, and one EOL mechanism — `.gitignore`, `.editorconfig`, `.gitattributes`
+- [ ] T005 Add or merge VS Code format-on-save/paste settings for rustfmt (via rust-analyzer) plus extensions, and the `.gitignore` exception that keeps `settings.json`/`extensions.json` tracked — `.vscode/settings.json`, `.vscode/extensions.json`, `.gitignore` (depends: T004)
+- [ ] T006 Pin the stable Rust toolchain (rustfmt and Clippy components, minimal profile) — `rust-toolchain.toml` (depends: T001)
+- [ ] T007 Create detection-filled `AGENTS.md` plus the thin `CLAUDE.md` shim (trunk-based branching on the actual default branch; Cargo gate commands listed as pending Phase 1 verification, not claimed verified) — `AGENTS.md`, `CLAUDE.md` (depends: T004, T005, T006)
+- [ ] T008 Add a PR template adapted to the gates actually wired — `.github/pull_request_template.md` (depends: T002)
+- [ ] T009 Add the Rust CI workflow on `windows-latest` (the target platform is Windows-only per ADR-0002) mirroring `cargo fmt --all --check`, Clippy with warnings denied by exactly one mechanism, `cargo test`, and release build — action majors verified from primary sources at scaffold time, `permissions: contents: read`, exactly one toolchain route and one cache mechanism — `.github/workflows/rust.yml` (depends: T002, T006, T007)
+
+### Phase 1: Feasibility spikes and layout confirmation
+
+Entry criteria: Phase 0 exit criteria met, including T002/T003 decisions recorded. Creating the minimal workspace needed to run the spikes belongs to this phase, not Phase 0.
+Exit criteria: GPUI window runs on Windows; one virtual pad plugs in and updates; two keyboards are distinguished by Raw Input including while the window is minimised; device-identity behaviour across replug is recorded; crate versions and workspace layout are pinned and recorded in Progress; the Phase 0 scaffold is now verified against the created workspace (fmt/Clippy/test/build gates run, config discovery resolves, `AGENTS.md` commands and CI step commands updated where drift was found, toolchain pin checked against the pinned GPUI version).
+
+- [ ] T010 Prove GPUI hello-window on Windows (create, minimise, close) with a pinned GPUI version — `crates/multikbd-app/src/main.rs`
+- [ ] T011 Evaluate ViGEm Rust clients and prove one Xbox 360 target can plug in, update, and unplug — `crates/multikbd-windows/examples/vigem_spike.rs` (depends: T010)
+- [ ] T012 Prove Raw Input distinguishes two keyboards by device and still reports while minimised/background — `crates/multikbd-windows/examples/raw_input_spike.rs` (depends: T010)
+- [ ] T013 Record keyboard identity behaviour across unplug/replug (same and different port) and define the best-effort identity key — `docs/implementation-plan.md` (Progress section) (depends: T012)
+- [ ] T014 Confirm workspace layout and pin exact dependency versions; verify the Phase 0 toolchain pin, editor/agent/CI wiring, and gate commands against the created workspace — `Cargo.toml` (depends: T010, T011, T012)
+
+### Phase 2: Domain core and persistence
+
+Entry criteria: Phase 1 exit criteria met, including T013's identity definition.
+Exit criteria: `cargo test` passes for the core crate; the core builds with no GPUI or Windows-only dependencies.
+
+- [ ] T015 Define the 24 Controller Functions and the virtual report state (full-deflection axes, opposing directions cancel, triggers report full press) — `crates/multikbd-core/src/controller.rs`
+- [ ] T016 Define Slot, Preset, and Input Assignment models plus Default/Empty built-in Presets (exact Default keys chosen and recorded in Progress) — `crates/multikbd-core/src/model.rs`
+- [ ] T017 Implement overlap validation (same key twice in one Preset, or on one Physical Keyboard across Slots) — `crates/multikbd-core/src/validation.rs` (depends: T015, T016)
+- [ ] T018 Implement JSON persistence in per-user app data with load, save-on-change (autosave), and missing/corrupt-file handling — `crates/multikbd-core/src/persistence.rs` (depends: T016)
+- [ ] T019 Add unit tests for controller state aggregation, overlap validation, and persistence round-trip — `crates/multikbd-core/tests/domain.rs` (depends: T015, T016, T017, T018)
+
+### Phase 3: Windows platform adapters
+
+Entry criteria: Phase 2 exit criteria met.
+Exit criteria: a harness or example distinguishes two keyboards live and drives a pad visible in the Windows game-controllers panel; absent ViGEmBus produces the classified, actionable error.
+
+- [ ] T020 Define platform traits and event types in the core (keyboard events with device identity; pad sink) — `crates/multikbd-core/src/platform.rs` (depends: T015)
+- [ ] T021 Implement the ViGEmBus pad sink (plug, update, unplug) and classify missing/incompatible-driver errors — `crates/multikbd-windows/src/vigem.rs` (depends: T011, T020)
+- [ ] T022 Implement Raw Input keyboard enumeration and event stream — `crates/multikbd-windows/src/raw_input.rs` (depends: T012, T020)
+- [ ] T023 Implement device identity mapping and add/remove notifications on top of Raw Input enumeration — `crates/multikbd-windows/src/device.rs` (depends: T013, T022)
+
+### Phase 4: Emulation engine
+
+Entry criteria: Phase 3 exit criteria met.
+Exit criteria: engine tests pass against fake input/pad implementations, covering both split modes, unplug-mid-press clearing, and neutral-on-stop.
+
+- [ ] T024 Implement routing from keyboard events through Input Assignments and Presets into per-Slot report state — `crates/multikbd-core/src/engine.rs` (depends: T017, T020)
+- [ ] T025 Implement stuck-input safety (clear a removed device's held keys, send neutral before unplug, send neutral on stop) — `crates/multikbd-core/src/engine.rs` (depends: T024)
+- [ ] T026 Implement pad lifecycle (plug only assigned Slots in Slot order, assigned-but-absent stays plugged and neutral, unassigned gets no pad) — `crates/multikbd-core/src/engine.rs`, `crates/multikbd-windows/src/vigem.rs` (depends: T021, T024)
+- [ ] T027 Add engine tests with fakes (one keyboard split across two Slots, two keyboards, unplug-mid-press, stop/unplug neutrality) — `crates/multikbd-core/tests/engine.rs` (depends: T025, T026)
+
+### Phase 5: GPUI application
+
+Entry criteria: Phase 4 exit criteria met.
+Exit criteria: the application configures assignments and Presets, starts/stops Emulation, freezes configuration while running, and surfaces the missing-driver error — verified manually against the Phase 5 checklist in Verification.
+
+- [ ] T028 Build the GPUI application shell (single process, window lifecycle, close stops Emulation) — `crates/multikbd-app/src/main.rs` (depends: T010, T014)
+- [ ] T029 Build the Slot overview (four Slots, keyboard picker, Preset picker, present/absent indicators) — `crates/multikbd-app/src/ui/slot_overview.rs` (depends: T016, T023)
+- [ ] T030 Build the Preset editor (24 functions, capture scoped to the Slot's keyboard, validation errors block apply) — `crates/multikbd-app/src/ui/preset_editor.rs` (depends: T017, T022)
+- [ ] T031 Build Emulation controls (global Start/Stop, configuration frozen while running, minimise-safe) — `crates/multikbd-app/src/ui/emulation_controls.rs` (depends: T024, T028)
+- [ ] T032 Wire live platform events into the engine and pads (keyboard add/remove updates the picker; absent assigned keyboard routes neutral) — `crates/multikbd-app/src/main.rs` (depends: T023, T026, T029)
+- [ ] T033 Surface classified errors in the UI (missing/incompatible ViGEmBus with remediation steps, no partial Emulation start; corrupt config handling) — `crates/multikbd-app/src/ui/errors.rs` (depends: T021, T031)
+
+### Phase 6: Integration and acceptance
+
+Entry criteria: Phase 5 exit criteria met; acceptance game recorded — 2XKO, the first target game (selected by the user 2026-12-25); two Physical Keyboards available for the two-keyboard scenario.
+Exit criteria: every acceptance scenario below has dated evidence recorded, or a dated, explicit waiver/defect entry.
+
+- [ ] T034 Create the acceptance evidence record (build, OS, keyboard models/ports, ViGEmBus version, game title/version) — `docs/acceptance/v1-evidence.md`
+- [ ] T035 Verify one Physical Keyboard split across two Slots drives two pads in the named game — `docs/acceptance/v1-evidence.md` (depends: T034)
+- [ ] T036 Verify two Physical Keyboards each drive their own pad in one named-game session — `docs/acceptance/v1-evidence.md` (depends: T034)
+- [ ] T037 Verify safety behaviour (unplug/stop mid-press leaves no stuck inputs; absent assigned Slot stays connected and neutral; unassigned Slot has no pad) — `docs/acceptance/v1-evidence.md` (depends: T034)
+- [ ] T038 Verify missing-ViGEmBus error path and no-partial-start behaviour — `docs/acceptance/v1-evidence.md` (depends: T034)
+- [ ] T039 Verify restart persistence (Assignments and Presets survive; overlap validation still blocks illegal states) — `docs/acceptance/v1-evidence.md` (depends: T034)
+
+### Phase 7: Personal-use packaging and handover
+
+Entry criteria: Phase 6 exit criteria met.
+Exit criteria: a release binary runs on the target personal machine; user documentation exists; this plan is set to `completed` by the user after the final audit pass.
+
+- [ ] T040 Produce the release build and record build/run prerequisites (ViGEmBus installed separately; runtime data location) — `README.md` (depends: T035–T039)
+- [ ] T041 Write the user quick-start (assign, start, stop; observer-only leak warning; ghosting caveat) — `README.md` (depends: T040)
+- [ ] T042 Run the final conformance pass (glossary terms, ADR compliance, evidence completeness) and freeze this plan — `docs/implementation-plan.md` (depends: T034–T041)
+
+## Dependencies and blockers
+
+- Gate: no scaffold or implementation starts until the user reviews this plan, sets it `active`, and gives the go-ahead (deferred 2026-12-25).
+- Scaffold decisions (Phase 0 only): CI provider confirmation (T002) blocks only T008/T009; Cocogitto installation (T003) happens only on explicit confirmation; the license gap is recorded, not created, while v1 has no public intent. The toolchain pin (T006) is rechecked against the pinned GPUI version in Phase 1 (T014) because the exact GPUI version is not known yet.
+- Acceptance game: 2XKO — selected by the user 2026-12-25 as the first target game to support and the Phase 6 acceptance test game (title/version recorded per scenario at T034). This replaces the earlier `NEEDS CLARIFICATION` marker.
+- User hardware fact: keyboard models/ports for T013 and T036; T036 is blocked until two Physical Keyboards are available.
+- Toolchain fact (Phase 1): Windows MSVC build tools and SDK for GPUI/ViGEm/Raw Input builds; ViGEmBus installed on the development machine for T011 onward.
+- Ordering: Phases 0→1→2→3→4→5→6→7 are sequential; `[P]` parallel marking is intentionally unused because each phase's exit gate feeds the next.
+
+## Risks
+
+| Risk | Likelihood | Impact | Mitigation |
+|---|---|---|---|
+| Scaffold written before any workspace exists: `AGENTS.md` commands, CI steps, or toolchain pin drift from reality | Medium | Low | Phase 0 exit records Cargo gates as not yet run; T014/Phase 1 exit re-verifies and updates them against the created workspace. |
+| GPUI pre-1.0 breaking changes destabilise the app ([ADR-0001](adr/0001-gpui-frontend-pinned-pre1.md)) | High | Medium | Pin exact versions (T010/T014); keep GPUI in the app crate only; treat upgrades as deliberate migrations. |
+| Keyboard identity is unstable for identical keyboards across replugs | Medium | Medium | T013 spike defines the best-effort identity key; manual reassignment is the documented remedy. |
+| Observer-only leak ([ADR-0003](adr/0003-rawinput-observer-only-v1.md)) makes the acceptance game double-react to keyboard + pad | Medium | High | Recorded acceptance gap; early pad visibility check in Phase 3 exit; blocking spike is the first post-v1 plan if the named game is affected. |
+| Stuck pad inputs after unplug-mid-press (missed key-up) or abnormal exit | Medium | High | T025 clears per-device held keys on removal and sends neutral before unplug/on stop; T037 verifies. |
+| Cheap-keyboard ghosting makes Default Preset combinations unreliable | High | Medium | Documented hardware limit; Default keys recorded with rationale (T016); UI validation prevents app-side conflicts only. |
+| ViGEmBus missing or version-incompatible on the run machine | Medium | Medium | Classified errors with remediation (T021/T033); T038 verifies; driver is never bundled in v1. |
+| Minimised/unelevated app misses Raw Input when an elevated fullscreen game has focus | Unknown | High | T012 must prove background/minimised receipt; Phase 6 (T035/T036) re-proves it in the named game before acceptance. |
+| Scope creep toward reference parity (blocking, games library, tester) | Medium | Medium | Non-scope list above; parity additions require a new plan. |
+
+## Rollout and rollback
+
+Rollout is personal use only: a locally built release binary on one machine, configuration and Presets as JSON in per-user app data, ViGEmBus installed separately by the user. There is no installer, migration, or public release in v1, so rollout is: pass Phase 6, build release (T040), copy the binary, keep a backup copy of the JSON data before adopting a new build.
+Rollback: stop Emulation (pads unplug, neutral is sent), revert to the previous binary, and restore the backed-up JSON data if a format change is suspected. Trigger: any Phase 6 safety failure (stuck inputs, wrong pad routing) or a crash on start; ViGEmBus itself is untouched by rollback.
+
+## Verification and definition of done
+
+- Phase gates: each phase's exit criteria above must be met and recorded before the next phase starts.
+- Phase 0 scaffold checks: detection/decisions recorded, gaps explicit; `settings.json` parses and its formatter IDs match extensions; `git check-ignore` shows `settings.json` not ignored and a scratch `.vscode/` path ignored; no `<placeholder>` text in `AGENTS.md`/`CLAUDE.md`; the shim carries no duplicated rules; only the trunk-based branching variant is present; Cargo gates reported as not run (no workspace yet).
+- Phase 1 scaffold re-verification: `cargo fmt --all --check`, Clippy with warnings denied, `cargo test`, and build run against the created workspace; config discovery actually resolves; every command named in `AGENTS.md` and every CI `run:` step exists.
+- Automated: `cargo test` for the core crate (T019, T027) must pass; the core must build without GPUI/Windows-only dependencies.
+- Phase 5 manual checklist: assign keyboard + Preset per Slot; capture a key from the wrong keyboard is ignored; overlapping assignment is refused; Start plugs assigned pads only; editing while running is disabled; minimise game-ward and confirm input still routes; Stop and window-close each leave neutral, unplugged pads; missing-driver error appears with no partial start.
+- Whole-plan done (v1): T035, T036, T037 pass in the named real game with pads visible in the Windows game-controllers panel, plus T038 and T039 pass, all recorded in `docs/acceptance/v1-evidence.md` with date, build, OS, keyboards, ViGEmBus version, and game version per scenario.
+- Audit minimum per scenario: date, build identifier, Windows version, keyboard model/connection per Slot, ViGEmBus version, game title/version, steps, observed result, PASS/FAIL.
+
+## Traceability
+
+| Decision | Source | Tasks | Verified by |
+|---|---|---|---|
+| Operations scaffold before application code | [Progress](#progress) (2026-12-25, `init-scaffold` reference) | T001–T009 | Phase 0 exit; re-verified at T014 |
+| GPUI frontend, version pinned | [ADR-0001](adr/0001-gpui-frontend-pinned-pre1.md) | T010, T014, T028 | Phase 1 exit; Phase 5 checklist |
+| Windows-only, Xbox 360 via ViGEmBus, max 4, no Guide | [ADR-0002](adr/0002-windows-only-xbox360-vigem.md) | T011, T015, T021, T026 | Phase 3 exit; T035/T036 |
+| Raw Input observer-only v1, blocking deferred | [ADR-0003](adr/0003-rawinput-observer-only-v1.md) | T012, T022 | Phase 1/3 exits; leak recorded at T035 |
+| Both split modes via Input Assignment | [Glossary](../GLOSSARY.md) | T016, T024 | T027, T035, T036 |
+| Overlap is a validation error; one key per Controller Function | [Glossary](../GLOSSARY.md) | T017, T030 | T019, T039 |
+| No stuck inputs (neutral/clear on stop, unplug, removal) | [Glossary](../GLOSSARY.md) | T025, T026 | T027, T037 |
+| JSON persistence, autosave | [Progress](#progress) (2026-12-25 design confirmation) | T018 | T019, T039 |
+| Missing ViGEmBus fails cleanly, never bundled | [Progress](#progress) (2026-12-25 design confirmation) | T021, T033 | T038 |
+
+## Progress
+
+- 2026-12-25: Plan created in `draft` from the confirmed design (Q1–Q30 all accepted as recommended); glossary and ADR-0001–0003 already recorded. No implementation started — user instruction: do not implement yet. Acceptance game(s) remain `NEEDS CLARIFICATION` before Phase 6.
+- 2026-12-25: Standardised and audit-checked against the `standardize-markdown-docs` plan standard (full tier); clarified exact paths/dependencies on T002, T004, T026–T031 (pre-renumbering IDs). No scope or design change.
+- 2026-12-25: Amended per user request — inserted Phase 0 project scaffold as the first step once accepted, following the `init-scaffold` skill as reference (operations baseline only; no application code, layout, or framework choices). Existing phases shifted to 1–7 and tasks renumbered T001–T042 while still `draft` (IDs become stable only on `active`). Scaffold task dependencies made explicit points: CI provider confirmation (T002), Cocogitto only on explicit confirmation and no `LICENSE` without public intent (T003), Phase 1 re-verification of scaffold gates/commands/toolchain pin (T014). Detection at amendment time: git repo present on `main`, no remote, docs untracked, no Cargo project or baseline files yet, rustc/cargo 1.92.0 installed. No scaffold executed yet.
+- 2026-12-25: Acceptance game selected by the user — 2XKO is the first target game to support and the Phase 6 acceptance test game. `NEEDS CLARIFICATION` marker removed from Dependencies and Phase 6 entry criteria.
+- 2026-12-25: User deferred the Phase 0 micro-decisions to scaffold execution — CI provider (T002), Cocogitto install yes/no (T003), and license posture (T003). No design decision remains blocking plan approval; remaining facts to confirm later are two-keyboard availability and MSVC SDK + ViGEmBus on the development machine.
