@@ -47,6 +47,7 @@ fn presence_events_have_a_keyboard_but_no_key() {
 struct FakeKeyboardSource {
     present: Vec<PhysicalKeyboardId>,
     pending: VecDeque<KeyboardEvent>,
+    poll_error: Option<PlatformError>,
 }
 
 impl KeyboardEventSource for FakeKeyboardSource {
@@ -54,24 +55,33 @@ impl KeyboardEventSource for FakeKeyboardSource {
         self.present.clone()
     }
 
-    fn poll_event(&mut self) -> Option<KeyboardEvent> {
-        self.pending.pop_front()
+    fn poll_event(&mut self) -> Result<Option<KeyboardEvent>, PlatformError> {
+        match &self.poll_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(self.pending.pop_front()),
+        }
     }
 }
 
 #[test]
 fn keyboard_source_reports_present_keyboards_and_drains_events_in_order() {
+    // Both initially-present keyboards are announced first (the stream
+    // is self-contained), then live key events follow.
     let mut source: Box<dyn KeyboardEventSource> = Box::new(FakeKeyboardSource {
         present: vec![keyboard_id("usb-kbd"), keyboard_id("built-in-kbd")],
         pending: VecDeque::from([
             KeyboardEvent::KeyboardAdded {
                 keyboard_id: keyboard_id("usb-kbd"),
             },
+            KeyboardEvent::KeyboardAdded {
+                keyboard_id: keyboard_id("built-in-kbd"),
+            },
             KeyboardEvent::KeyDown {
                 keyboard_id: keyboard_id("usb-kbd"),
                 key: Key::Enter,
             },
         ]),
+        poll_error: None,
     });
 
     assert_eq!(
@@ -80,18 +90,41 @@ fn keyboard_source_reports_present_keyboards_and_drains_events_in_order() {
     );
     assert_eq!(
         source.poll_event(),
-        Some(KeyboardEvent::KeyboardAdded {
+        Ok(Some(KeyboardEvent::KeyboardAdded {
             keyboard_id: keyboard_id("usb-kbd")
-        })
+        }))
     );
     assert_eq!(
         source.poll_event(),
-        Some(KeyboardEvent::KeyDown {
+        Ok(Some(KeyboardEvent::KeyboardAdded {
+            keyboard_id: keyboard_id("built-in-kbd")
+        }))
+    );
+    assert_eq!(
+        source.poll_event(),
+        Ok(Some(KeyboardEvent::KeyDown {
             keyboard_id: keyboard_id("usb-kbd"),
             key: Key::Enter,
+        }))
+    );
+    assert_eq!(source.poll_event(), Ok(None));
+}
+
+#[test]
+fn keyboard_source_poll_failure_is_classified_not_empty() {
+    let mut source = FakeKeyboardSource {
+        present: Vec::new(),
+        pending: VecDeque::new(),
+        poll_error: Some(PlatformError::SourceFailed {
+            message: "enumeration failed".to_owned(),
+        }),
+    };
+    assert_eq!(
+        source.poll_event(),
+        Err(PlatformError::SourceFailed {
+            message: "enumeration failed".to_owned()
         })
     );
-    assert_eq!(source.poll_event(), None);
 }
 
 /// Records every call in a shared log so a test can assert the exact
@@ -111,6 +144,13 @@ impl RecordingSink {
             update_error: None,
         }
     }
+
+    fn outcome(error: &Option<PlatformError>) -> Result<(), PlatformError> {
+        match error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
 }
 
 impl VirtualControllerSink for RecordingSink {
@@ -118,24 +158,18 @@ impl VirtualControllerSink for RecordingSink {
         self.calls
             .borrow_mut()
             .push(format!("plug slot={}", slot.index()));
-        match &self.plug_error {
-            Some(error) => Err(error.clone()),
-            None => Ok(()),
-        }
+        Self::outcome(&self.plug_error)
     }
 
     fn update(&mut self, slot: SlotId, report: ControllerReport) -> Result<(), PlatformError> {
         self.calls.borrow_mut().push(format!(
-            "update slot={} buttons={:#06x} lx={} lt={}",
+            "update slot={} buttons={:#06x} left_stick_x={} left_trigger={}",
             slot.index(),
             report.buttons.bits(),
             report.left_stick_x,
             report.left_trigger
         ));
-        match &self.update_error {
-            Some(error) => Err(error.clone()),
-            None => Ok(()),
-        }
+        Self::outcome(&self.update_error)
     }
 
     fn unplug(&mut self, slot: SlotId) -> Result<(), PlatformError> {
@@ -168,12 +202,7 @@ fn controller_sink_forwards_plug_update_unplug_in_order() {
         *calls.borrow(),
         vec![
             "plug slot=1".to_owned(),
-            format!(
-                "update slot=1 buttons={:#06x} lx={} lt={}",
-                ButtonSet::A.bits(),
-                ControllerReport::AXIS_MAX,
-                ControllerReport::TRIGGER_FULL_PRESS
-            ),
+            "update slot=1 buttons=0x1000 left_stick_x=32767 left_trigger=255".to_owned(),
             "unplug slot=1".to_owned(),
         ]
     );
@@ -191,6 +220,7 @@ fn platform_errors_keep_their_classification() {
         update_error: Some(PlatformError::UpdateFailed {
             slot: SlotId::ALL[2],
             message: "transient bus error 259".to_owned(),
+            transient: true,
         }),
         ..RecordingSink::new(Rc::new(RefCell::new(Vec::new())))
     };
@@ -199,6 +229,7 @@ fn platform_errors_keep_their_classification() {
         Err(PlatformError::UpdateFailed {
             slot: SlotId::ALL[2],
             message: "transient bus error 259".to_owned(),
+            transient: true,
         })
     );
 }

@@ -2,10 +2,11 @@
 //! core and the Windows adapters.
 //!
 //! The Emulation engine (Phase 4) and the app wiring (Phase 5) consume
-//! only these types. The Windows crate implements them: Raw Input
-//! enumeration and its event stream behind [`KeyboardEventSource`]
-//! (T022), device-identity mapping and add/remove notifications on top
-//! of it (T023), and the ViGEmBus sink behind
+//! only these types. The Windows crate implements them in two layers:
+//! Raw Input enumeration and its event stream (T022) run inside that
+//! crate, and the device-identity mapping with add/remove
+//! notifications built on top of them (T023) is what implements
+//! [`KeyboardEventSource`]; the ViGEmBus sink implements
 //! [`VirtualControllerSink`] (T021). Tests substitute fakes at the same
 //! seam (T027), so no Windows type — no device handle, no driver error
 //! code — ever crosses it. Platform failures arrive classified as
@@ -91,24 +92,41 @@ impl KeyboardEvent {
 /// Contract every adapter keeps:
 ///
 /// - [`present_keyboards`](KeyboardEventSource::present_keyboards)
-///   lists each currently present Physical Keyboard exactly once.
-///   Order is adapter-defined and not significant; callers that need
-///   an order (Slot order) impose their own.
+///   lists the identities of the currently present Physical
+///   Keyboards, one entry per distinct identity. Identities are
+///   best-effort (T013): two identical-model Physical Keyboards can
+///   share one identity and then appear as a single entry — the
+///   documented ambiguity whose remedy is manual reassignment. Order
+///   is adapter-defined and not significant; callers that need an
+///   order (Slot order) impose their own.
 /// - Polling returns pending events in the order they occurred, and
 ///   presence events are emitted exactly when the present set changes.
+///   Keyboards already present when the source is created are
+///   announced with a `KeyboardAdded` each, so the stream is
+///   self-contained; applying one for an identity the caller already
+///   seeded from the snapshot is idempotent. The snapshot may run
+///   ahead of the polled stream (events queued but not yet polled), so
+///   callers seed from the snapshot and then apply the stream rather
+///   than diffing the two.
 /// - Key events are emitted only for keyboards present when the key
 ///   moved: after a removal, no key event for that identity arrives
 ///   until it is added again.
+/// - A failure to enumerate or pump input is reported as
+///   [`PlatformError::SourceFailed`] from polling, never disguised as
+///   "no keyboards" or "no events".
 ///
 /// Note the observer-only posture (ADR-0003): sourcing events here
 /// never blocks keystrokes from also reaching the focused app.
 pub trait KeyboardEventSource {
-    /// Every Physical Keyboard present right now, each exactly once.
+    /// The identities of the Physical Keyboards present right now, one
+    /// entry per distinct identity (see the trait docs on the
+    /// identical-model ambiguity).
     fn present_keyboards(&self) -> Vec<PhysicalKeyboardId>;
 
     /// The next pending event, in occurrence order, or `None` when no
-    /// event is pending. Never blocks.
-    fn poll_event(&mut self) -> Option<KeyboardEvent>;
+    /// event is pending. Never blocks. A pump/enumeration failure is
+    /// [`PlatformError::SourceFailed`], distinct from `Ok(None)`.
+    fn poll_event(&mut self) -> Result<Option<KeyboardEvent>, PlatformError>;
 }
 
 /// Sink presenting one Virtual Controller per Slot.
@@ -119,19 +137,31 @@ pub trait KeyboardEventSource {
 ///
 /// - [`plug`](VirtualControllerSink::plug) presents the Slot's Virtual
 ///   Controller; plugging a Slot that is already plugged in is
-///   [`PlatformError::AlreadyPlugged`].
+///   [`PlatformError::AlreadyPlugged`]. A failed plug leaves the Slot
+///   not plugged in — the adapter rolls back any partial presentation
+///   before returning the error — so the caller may assume the Slot is
+///   clean and that retrying is safe (T026/T033 rollback relies on
+///   this; no `is_plugged` query is needed).
 /// - [`update`](VirtualControllerSink::update) forwards one report to
 ///   a plugged-in Virtual Controller; updating one that is not plugged
-///   in is [`PlatformError::NotPlugged`]. An
-///   [`UpdateFailed`](PlatformError::UpdateFailed) may be transient —
-///   a single failed submit does not mean the Virtual Controller is
-///   gone — so callers classify it rather than treating it as fatal
-///   (see T011/T033).
+///   in is [`PlatformError::NotPlugged`], and any failure leaves the
+///   plugged state unchanged. [`UpdateFailed`](PlatformError::UpdateFailed)
+///   carries the adapter's classification: `transient: true` means the
+///   submit likely failed spuriously (the T011 pacing finding —
+///   back-to-back submits can be rejected) and the Virtual Controller
+///   is still there; the adapter paces its submits to make this rare,
+///   and the caller decides the response (reports are complete state,
+///   so the next update supersedes a dropped one; a transient failure
+///   must not be treated as fatal or as an unplug, T033).
+///   `transient: false` means the Virtual Controller is gone or
+///   unusable and the caller should stop reporting to that Slot.
 /// - [`unplug`](VirtualControllerSink::unplug) removes the Virtual
 ///   Controller; unplugging one that is not plugged in is
 ///   [`PlatformError::NotPlugged`]. The sink synthesises nothing on
 ///   the way out: callers send
-///   [`ControllerReport::NEUTRAL`] first (the engine does, T025).
+///   [`ControllerReport::NEUTRAL`] first (the engine does, T025). A
+///   failed unplug leaves the Virtual Controller plugged in, so the
+///   caller may retry the unplug.
 pub trait VirtualControllerSink {
     /// Present the Virtual Controller for `slot`.
     fn plug(&mut self, slot: SlotId) -> Result<(), PlatformError>;
@@ -150,7 +180,9 @@ pub trait VirtualControllerSink {
 /// [`DriverAccessDenied`](PlatformError::DriverAccessDenied)) describe
 /// the ViGEmBus bus itself and carry no Slot: the whole sink is
 /// unusable until the driver situation is fixed, and Emulation must
-/// not start partially (T033). The per-Slot variants describe one
+/// not start partially (T033). [`SourceFailed`](PlatformError::SourceFailed)
+/// likewise carries no Slot: the keyboard event source could not
+/// enumerate or pump input. The per-Slot variants describe one
 /// Virtual Controller's lifecycle or reporting failure and carry the
 /// adapter's human-readable detail in `message` — never a raw
 /// platform error type, which stays inside the Windows adapter.
@@ -185,18 +217,28 @@ pub enum PlatformError {
         /// Human-readable detail from the adapter.
         message: String,
     },
-    /// Forwarding a report failed. Possibly transient: see
+    /// Forwarding a report failed, classified by `transient`: see
     /// [`VirtualControllerSink`].
     UpdateFailed {
         /// The Slot whose Virtual Controller rejected the report.
         slot: SlotId,
         /// Human-readable detail from the adapter.
         message: String,
+        /// `true` when the failure is likely spurious and the Virtual
+        /// Controller is still plugged in (the next update supersedes
+        /// the dropped report); `false` when it is gone or unusable.
+        transient: bool,
     },
-    /// Removing the Virtual Controller failed.
+    /// Removing the Virtual Controller failed; it remains plugged in
+    /// and the unplug may be retried.
     UnplugFailed {
         /// The Slot that could not be unplugged.
         slot: SlotId,
+        /// Human-readable detail from the adapter.
+        message: String,
+    },
+    /// The keyboard event source could not enumerate or pump input.
+    SourceFailed {
         /// Human-readable detail from the adapter.
         message: String,
     },
@@ -224,7 +266,7 @@ impl fmt::Display for PlatformError {
                     "failed to plug in the Virtual Controller for {slot}: {message}"
                 )
             }
-            Self::UpdateFailed { slot, message } => {
+            Self::UpdateFailed { slot, message, .. } => {
                 write!(
                     f,
                     "failed to update the Virtual Controller for {slot}: {message}"
@@ -235,6 +277,9 @@ impl fmt::Display for PlatformError {
                     f,
                     "failed to unplug the Virtual Controller for {slot}: {message}"
                 )
+            }
+            Self::SourceFailed { message } => {
+                write!(f, "the keyboard event source failed: {message}")
             }
         }
     }
