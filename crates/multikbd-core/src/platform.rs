@@ -133,7 +133,8 @@ pub trait KeyboardEventSource {
 ///
 /// The engine owns the plug lifecycle (which Slots are assigned, in
 /// what order — T026) and the neutral-report safety rules; the sink
-/// only forwards. The contract, in terms a caller must keep:
+/// only forwards. A new sink starts with every Slot unplugged. The
+/// contract, in terms a caller must keep:
 ///
 /// - [`plug`](VirtualControllerSink::plug) presents the Slot's Virtual
 ///   Controller; plugging a Slot that is already plugged in is
@@ -155,6 +156,9 @@ pub trait KeyboardEventSource {
 ///   must not be treated as fatal or as an unplug, T033).
 ///   `transient: false` means the Virtual Controller is gone or
 ///   unusable and the caller should stop reporting to that Slot.
+///   The Slot nevertheless remains plugged in until it is
+///   unplugged, so recovery is unplug (a failed unplug may be
+///   retried) and then plug again.
 /// - [`unplug`](VirtualControllerSink::unplug) removes the Virtual
 ///   Controller; unplugging one that is not plugged in is
 ///   [`PlatformError::NotPlugged`]. The sink synthesises nothing on

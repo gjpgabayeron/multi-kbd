@@ -129,19 +129,27 @@ fn keyboard_source_poll_failure_is_classified_not_empty() {
 
 /// Records every call in a shared log so a test can assert the exact
 /// sequence driven through a trait object by an engine (or the app
-/// wiring).
+/// wiring). Also models the contract's per-Slot plug state: injected
+/// errors take precedence over lifecycle guards (as a real adapter
+/// reports a driver fault before per-Slot state), a failed plug or
+/// unplug leaves the plug state unchanged, and lifecycle violations
+/// return `AlreadyPlugged`/`NotPlugged`.
 struct RecordingSink {
     calls: Rc<RefCell<Vec<String>>>,
+    plugged: Vec<SlotId>,
     plug_error: Option<PlatformError>,
     update_error: Option<PlatformError>,
+    unplug_error: Option<PlatformError>,
 }
 
 impl RecordingSink {
     fn new(calls: Rc<RefCell<Vec<String>>>) -> Self {
         Self {
             calls,
+            plugged: Vec::new(),
             plug_error: None,
             update_error: None,
+            unplug_error: None,
         }
     }
 
@@ -158,7 +166,12 @@ impl VirtualControllerSink for RecordingSink {
         self.calls
             .borrow_mut()
             .push(format!("plug slot={}", slot.index()));
-        Self::outcome(&self.plug_error)
+        Self::outcome(&self.plug_error)?;
+        if self.plugged.contains(&slot) {
+            return Err(PlatformError::AlreadyPlugged { slot });
+        }
+        self.plugged.push(slot);
+        Ok(())
     }
 
     fn update(&mut self, slot: SlotId, report: ControllerReport) -> Result<(), PlatformError> {
@@ -169,14 +182,25 @@ impl VirtualControllerSink for RecordingSink {
             report.left_stick_x,
             report.left_trigger
         ));
-        Self::outcome(&self.update_error)
+        Self::outcome(&self.update_error)?;
+        if self.plugged.contains(&slot) {
+            Ok(())
+        } else {
+            Err(PlatformError::NotPlugged { slot })
+        }
     }
 
     fn unplug(&mut self, slot: SlotId) -> Result<(), PlatformError> {
         self.calls
             .borrow_mut()
             .push(format!("unplug slot={}", slot.index()));
-        Ok(())
+        Self::outcome(&self.unplug_error)?;
+        if self.plugged.contains(&slot) {
+            self.plugged.retain(|plugged| *plugged != slot);
+            Ok(())
+        } else {
+            Err(PlatformError::NotPlugged { slot })
+        }
     }
 }
 
@@ -252,5 +276,67 @@ fn platform_error_display_names_the_driver_problem() {
         }
         .to_string()
         .contains("Slot 1")
+    );
+}
+
+#[test]
+fn controller_sink_rejects_lifecycle_violations() {
+    let mut sink = RecordingSink::new(Rc::new(RefCell::new(Vec::new())));
+    let slot = SlotId::ALL[0];
+
+    assert_eq!(
+        sink.update(slot, ControllerReport::NEUTRAL),
+        Err(PlatformError::NotPlugged { slot })
+    );
+    assert_eq!(sink.unplug(slot), Err(PlatformError::NotPlugged { slot }));
+
+    sink.plug(slot).expect("plug");
+    assert_eq!(sink.plug(slot), Err(PlatformError::AlreadyPlugged { slot }));
+    sink.update(slot, ControllerReport::NEUTRAL)
+        .expect("update");
+    sink.unplug(slot).expect("unplug");
+    assert_eq!(
+        sink.update(slot, ControllerReport::NEUTRAL),
+        Err(PlatformError::NotPlugged { slot })
+    );
+}
+
+#[test]
+fn failed_sink_operations_leave_plug_state_unchanged() {
+    let slot = SlotId::ALL[0];
+    let mut sink = RecordingSink {
+        plug_error: Some(PlatformError::PlugFailed {
+            slot,
+            message: "no bus".to_owned(),
+        }),
+        ..RecordingSink::new(Rc::new(RefCell::new(Vec::new())))
+    };
+
+    assert!(sink.plug(slot).is_err());
+    sink.plug_error = None;
+    sink.plug(slot)
+        .expect("failed plug left the Slot unplugged, so retry plugs");
+
+    sink.update_error = Some(PlatformError::UpdateFailed {
+        slot,
+        message: "transient bus error 259".to_owned(),
+        transient: true,
+    });
+    assert!(sink.update(slot, ControllerReport::NEUTRAL).is_err());
+    sink.update_error = None;
+    sink.update(slot, ControllerReport::NEUTRAL)
+        .expect("failed update left the Slot plugged");
+
+    sink.unplug_error = Some(PlatformError::UnplugFailed {
+        slot,
+        message: "unplug stuck".to_owned(),
+    });
+    assert!(sink.unplug(slot).is_err());
+    sink.unplug_error = None;
+    sink.unplug(slot)
+        .expect("failed unplug left the Slot plugged, so retry unplugs");
+    assert_eq!(
+        sink.update(slot, ControllerReport::NEUTRAL),
+        Err(PlatformError::NotPlugged { slot })
     );
 }

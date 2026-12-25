@@ -70,7 +70,7 @@ Entry criteria: Phase 2 exit criteria met.
 Exit criteria: a harness or example distinguishes two keyboards live and drives a pad visible in the Windows game-controllers panel; absent ViGEmBus produces the classified, actionable error.
 
 - [x] T020 Define platform traits and event types in the core (keyboard events with device identity; Virtual Controller sink) — `crates/multikbd-core/src/platform.rs` (depends: T015)
-- [ ] T021 Implement the ViGEmBus pad sink (plug, update, unplug) and classify missing/incompatible-driver errors — `crates/multikbd-windows/src/vigem.rs` (depends: T011, T020)
+- [ ] T021 Implement the ViGEmBus Virtual Controller sink (plug, update, unplug) and classify missing/incompatible-driver errors — `crates/multikbd-windows/src/vigem.rs` (depends: T011, T020)
 - [ ] T022 Implement Raw Input keyboard enumeration and event stream — `crates/multikbd-windows/src/raw_input.rs` (depends: T012, T020)
 - [ ] T023 Implement device identity mapping and add/remove notifications on top of Raw Input enumeration — `crates/multikbd-windows/src/device.rs` (depends: T013, T022)
 
@@ -81,7 +81,7 @@ Exit criteria: engine tests pass against fake input/pad implementations, coverin
 
 - [ ] T024 Implement routing from keyboard events through Input Assignments and Presets into per-Slot report state — `crates/multikbd-core/src/engine.rs` (depends: T017, T020)
 - [ ] T025 Implement stuck-input safety (clear a removed device's held keys, send neutral before unplug, send neutral on stop) — `crates/multikbd-core/src/engine.rs` (depends: T024)
-- [ ] T026 Implement pad lifecycle (plug only assigned Slots in Slot order, assigned-but-absent stays plugged and neutral, unassigned gets no pad) — `crates/multikbd-core/src/engine.rs`, `crates/multikbd-windows/src/vigem.rs` (depends: T021, T024)
+- [ ] T026 Implement Virtual Controller lifecycle (plug only assigned Slots in Slot order, assigned-but-absent stays plugged and neutral, unassigned gets no Virtual Controller) — `crates/multikbd-core/src/engine.rs`, `crates/multikbd-windows/src/vigem.rs` (depends: T021, T024)
 - [ ] T027 Add engine tests with fakes (one keyboard split across two Slots, two keyboards, unplug-mid-press, stop/unplug neutrality) — `crates/multikbd-core/tests/engine.rs` (depends: T025, T026)
 
 ### Phase 5: GPUI application
@@ -93,7 +93,7 @@ Exit criteria: the application configures assignments and Presets, starts/stops 
 - [ ] T029 Build the Slot overview (four Slots, keyboard picker, Preset picker, present/absent indicators) — `crates/multikbd-app/src/ui/slot_overview.rs` (depends: T016, T023)
 - [ ] T030 Build the Preset editor (24 functions, capture scoped to the Slot's keyboard, validation errors block apply) — `crates/multikbd-app/src/ui/preset_editor.rs` (depends: T017, T022)
 - [ ] T031 Build Emulation controls (global Start/Stop, configuration frozen while running, minimise-safe) — `crates/multikbd-app/src/ui/emulation_controls.rs` (depends: T024, T028)
-- [ ] T032 Wire live platform events into the engine and pads (keyboard add/remove updates the picker; absent assigned keyboard routes neutral) — `crates/multikbd-app/src/main.rs` (depends: T023, T026, T029)
+- [ ] T032 Wire live platform events into the engine and Virtual Controllers (keyboard add/remove updates the picker; absent assigned keyboard routes neutral) — `crates/multikbd-app/src/main.rs` (depends: T023, T026, T029)
 - [ ] T033 Surface classified errors in the UI (missing/incompatible ViGEmBus with remediation steps, no partial Emulation start; corrupt config handling) — `crates/multikbd-app/src/ui/errors.rs` (depends: T021, T031)
 
 ### Phase 6: Integration and acceptance
