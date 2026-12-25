@@ -16,8 +16,9 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -128,13 +129,23 @@ impl RawInputSource {
         let (events_tx, receiver) = std::sync::mpsc::channel::<RawSourceEvent>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, PlatformError>>();
         let thread = std::thread::spawn(move || pump_thread(events_tx, ready_tx));
-        let thread_id = match ready_rx.recv() {
+        // Bounded handshake (SM-004): a pump thread stuck before
+        // reporting ready must fail construction, not hang it. On
+        // timeout the thread is detached rather than joined — once
+        // the receivers are gone its sends fail and it posts itself
+        // quit, so it terminates on its own.
+        let thread_id = match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(thread_id)) => thread_id,
             Ok(Err(error)) => {
                 let _ = thread.join();
                 return Err(error);
             }
-            Err(_) => {
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(PlatformError::SourceFailed {
+                    message: "raw input pump thread did not start within 5s".to_owned(),
+                });
+            }
+            Err(RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();
                 return Err(PlatformError::SourceFailed {
                     message: "raw input pump thread stopped during startup".to_owned(),

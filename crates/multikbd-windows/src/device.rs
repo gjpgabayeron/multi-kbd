@@ -15,7 +15,10 @@
 //! the set of identities changes: a replug that keeps an identity
 //! (even on a new handle) emits nothing, a second twin handle emits
 //! no second `KeyboardAdded`, and removing one twin handle while the
-//! other remains emits no `KeyboardRemoved`.
+//! other remains emits no `KeyboardRemoved`. A key whose handle a
+//! fresh enumeration still cannot place is dropped: it cannot be
+//! attributed to an identity, and enumeration itself succeeded, so
+//! no `SourceFailed` is raised for it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -48,9 +51,17 @@ fn identity_prefix(name: &str) -> &str {
     if second_segment.contains("VID_") {
         &name[..second_segment_end]
     } else {
-        match name.rfind('#') {
-            Some(last_hash) => &name[..last_hash],
-            None => name,
+        // Live paths end with an interface-GUID segment
+        // (`…#{884b96c3-…}`): strip that first, otherwise the
+        // last-segment strip below would remove only the GUID and
+        // keep the port-dependent instance segment.
+        let without_guid = match name.rfind('#') {
+            Some(last_hash) if name[last_hash + 1..].starts_with('{') => &name[..last_hash],
+            _ => name,
+        };
+        match without_guid.rfind('#') {
+            Some(last_hash) => &without_guid[..last_hash],
+            None => without_guid,
         }
     }
 }
@@ -120,13 +131,31 @@ fn diff_presence(
     (removed, added)
 }
 
+/// The raw event pump the device layer polls. Production uses
+/// [`RawInputSource`]; the private seam exists so the poll/reconcile
+/// transitions can be driven deterministically in tests (SM-002 in
+/// `docs/audits/raw-input-device-state-machine-audit-2026-12-26.md`).
+trait RawEventPump {
+    /// Next raw event without blocking, or `Ok(None)` when idle.
+    fn poll_raw_event(&mut self) -> Result<Option<RawSourceEvent>, PlatformError>;
+}
+
+impl RawEventPump for RawInputSource {
+    fn poll_raw_event(&mut self) -> Result<Option<RawSourceEvent>, PlatformError> {
+        self.poll_event()
+    }
+}
+
 /// `KeyboardEventSource` over Raw Input devices.
 ///
 /// Construction registers the Raw Input pump first (so no change is
 /// missed), then enumerates: keyboards already present are queued
 /// as `KeyboardAdded` events, one per distinct identity.
 pub struct DeviceKeyboardSource {
-    raw: RawInputSource,
+    raw: Box<dyn RawEventPump>,
+    /// Enumeration source (production: [`enumerate_keyboards`]);
+    /// injectable for deterministic reconcile tests.
+    enumerate: Box<dyn Fn() -> Result<Vec<EnumeratedKeyboard>, PlatformError>>,
     /// Stream truth: handles the polled stream has announced,
     /// in enumeration order. `present_keyboards` snapshots are
     /// tracked separately and may run ahead of this list.
@@ -156,9 +185,26 @@ impl DeviceKeyboardSource {
     /// keyboards present now, and queue a `KeyboardAdded` for each
     /// distinct identity.
     pub fn new() -> Result<Self, PlatformError> {
+        // Pump first, then enumerate: registering before the initial
+        // enumeration means a change in between arrives as a
+        // notification and reconciles instead of being missed.
         let raw = RawInputSource::new()?;
         let enumerated = enumerate_keyboards()?;
+        Ok(Self::assemble(
+            Box::new(raw),
+            Box::new(enumerate_keyboards),
+            enumerated,
+        ))
+    }
 
+    /// Seed the stream state from an initial enumeration: every
+    /// handle announced, one queued `KeyboardAdded` per distinct
+    /// identity, snapshot primed.
+    fn assemble(
+        raw: Box<dyn RawEventPump>,
+        enumerate: Box<dyn Fn() -> Result<Vec<EnumeratedKeyboard>, PlatformError>>,
+        enumerated: Vec<EnumeratedKeyboard>,
+    ) -> Self {
         let mut last_seen_name = HashMap::new();
         let mut announced = Vec::with_capacity(enumerated.len());
         for keyboard in &enumerated {
@@ -172,8 +218,9 @@ impl DeviceKeyboardSource {
             .collect::<VecDeque<_>>();
         let snapshot = dedupe_ids(&enumerated);
 
-        Ok(Self {
+        Self {
             raw,
+            enumerate,
             announced,
             last_seen_name,
             snapshot_cache: Mutex::new(snapshot),
@@ -181,7 +228,7 @@ impl DeviceKeyboardSource {
             reconcile_pending: false,
             deferred_key: None,
             deferred_error: None,
-        })
+        }
     }
 
     /// The full last-seen Raw Input device name for an identity, if
@@ -196,7 +243,7 @@ impl DeviceKeyboardSource {
     /// list. Removals are queued before additions. On failure the
     /// announced state is left untouched so the caller can retry.
     fn reconcile(&mut self) -> Result<(), PlatformError> {
-        let enumerated = enumerate_keyboards()?;
+        let enumerated = (self.enumerate)()?;
         let new_announced: Vec<(usize, PhysicalKeyboardId)> = enumerated
             .iter()
             .map(|keyboard| (keyboard.handle, physical_id(keyboard)))
@@ -249,7 +296,7 @@ impl DeviceKeyboardSource {
 
 impl KeyboardEventSource for DeviceKeyboardSource {
     fn present_keyboards(&self) -> Vec<PhysicalKeyboardId> {
-        match enumerate_keyboards() {
+        match (self.enumerate)() {
             Ok(enumerated) => {
                 let ids = dedupe_ids(&enumerated);
                 *self
@@ -304,7 +351,7 @@ impl KeyboardEventSource for DeviceKeyboardSource {
                 return Err(error);
             }
 
-            match self.raw.poll_event()? {
+            match self.raw.poll_raw_event()? {
                 None => return Ok(None),
                 Some(RawSourceEvent::Failed(message)) => {
                     self.deferred_error = Some(PlatformError::SourceFailed { message });
@@ -399,6 +446,30 @@ mod tests {
     }
 
     #[test]
+    fn guid_suffixed_live_names_keep_their_identity_across_instance_changes() {
+        // Live Raw Input names end with an interface-GUID segment
+        // (`…#{884b96c3-…}`); the generic fallback must strip the GUID
+        // *and* the instance segment before it, or the identity would
+        // change with the port-dependent instance (SM-001).
+        assert_eq!(
+            identity_prefix(
+                r"\\?\ACPI#DLLK09E1#4&1c05bbf0&0#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
+            ),
+            r"\\?\ACPI#DLLK09E1"
+        );
+        assert_eq!(
+            identity_key(
+                r"\\?\HID#ConvertedDevice&Col01#5&379854aa&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}",
+                Some(&descriptor())
+            ),
+            identity_key(
+                r"\\?\HID#ConvertedDevice&Col01#5&abcdef01&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}",
+                Some(&descriptor())
+            )
+        );
+    }
+
+    #[test]
     fn diff_reports_only_identity_set_changes() {
         let a = id("a");
         let b = id("b");
@@ -473,6 +544,191 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert_eq!(ids[0], physical_id(&enumerated[0]));
         assert_eq!(ids[1], physical_id(&enumerated[2]));
+    }
+
+    struct FakePump {
+        events: VecDeque<Result<Option<RawSourceEvent>, PlatformError>>,
+    }
+
+    impl RawEventPump for FakePump {
+        fn poll_raw_event(&mut self) -> Result<Option<RawSourceEvent>, PlatformError> {
+            self.events.pop_front().unwrap_or(Ok(None))
+        }
+    }
+
+    fn raw_key(handle: usize, vkey: u16) -> RawSourceEvent {
+        RawSourceEvent::Key {
+            handle,
+            vkey,
+            make_code: 0,
+            flags: 0,
+        }
+    }
+
+    fn test_source(
+        pump_events: Vec<Result<Option<RawSourceEvent>, PlatformError>>,
+        enumerate_script: Vec<Result<Vec<EnumeratedKeyboard>, PlatformError>>,
+        initial: Vec<EnumeratedKeyboard>,
+    ) -> DeviceKeyboardSource {
+        let script = std::cell::RefCell::new(enumerate_script.into_iter().collect::<VecDeque<_>>());
+        DeviceKeyboardSource::assemble(
+            Box::new(FakePump {
+                events: pump_events.into_iter().collect(),
+            }),
+            Box::new(move || {
+                script
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("enumerate script exhausted")
+            }),
+            initial,
+        )
+    }
+
+    #[test]
+    fn deferred_key_is_emitted_after_the_added_it_triggered() {
+        let kb1 = enumerated(1, USB_A);
+        let kb2 = enumerated(2, ACPI);
+        let id1 = physical_id(&kb1);
+        let id2 = physical_id(&kb2);
+        let mut source = test_source(
+            vec![Ok(Some(raw_key(2, 0x41)))],
+            vec![Ok(vec![enumerated(1, USB_A), enumerated(2, ACPI)])],
+            vec![kb1],
+        );
+
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(KeyboardEvent::KeyboardAdded { keyboard_id: id1 }))
+        );
+        // The key arrived before its keyboard was announced; the
+        // Added from reconciliation must precede the attributed key.
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(KeyboardEvent::KeyboardAdded {
+                keyboard_id: id2.clone()
+            }))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(KeyboardEvent::KeyDown {
+                keyboard_id: id2,
+                key: multikbd_core::Key::KeyA,
+            }))
+        );
+        assert_eq!(source.poll_event(), Ok(None));
+    }
+
+    #[test]
+    fn reconcile_failure_surfaces_then_retries_and_drops_the_key() {
+        let kb1 = enumerated(1, USB_A);
+        let id1 = physical_id(&kb1);
+        let mut source = test_source(
+            vec![Ok(Some(raw_key(9, 0x41)))],
+            vec![
+                Err(PlatformError::SourceFailed {
+                    message: "boom".to_owned(),
+                }),
+                Ok(vec![enumerated(1, USB_A)]),
+            ],
+            vec![kb1],
+        );
+
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(KeyboardEvent::KeyboardAdded { keyboard_id: id1 }))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Err(PlatformError::SourceFailed {
+                message: "boom".to_owned()
+            })
+        );
+        // Retry succeeds; handle 9 is still unknown, so the deferred
+        // key is dropped and no event is invented for it.
+        assert_eq!(source.poll_event(), Ok(None));
+    }
+
+    #[test]
+    fn pump_failure_surfaces_after_queued_events_drain() {
+        let kb1 = enumerated(1, USB_A);
+        let kb2 = enumerated(2, ACPI);
+        let id1 = physical_id(&kb1);
+        let id2 = physical_id(&kb2);
+        let mut source = test_source(
+            vec![Ok(Some(RawSourceEvent::Failed(
+                "pump parse failed".to_owned(),
+            )))],
+            vec![],
+            vec![kb1, kb2],
+        );
+
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(KeyboardEvent::KeyboardAdded { keyboard_id: id1 }))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(KeyboardEvent::KeyboardAdded { keyboard_id: id2 }))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Err(PlatformError::SourceFailed {
+                message: "pump parse failed".to_owned()
+            })
+        );
+        assert_eq!(source.poll_event(), Ok(None));
+    }
+
+    #[test]
+    fn pump_death_is_a_sticky_source_failed() {
+        let stopped = || {
+            Err(PlatformError::SourceFailed {
+                message: "raw input pump thread stopped".to_owned(),
+            })
+        };
+        let mut source = test_source(vec![stopped(), stopped()], vec![], vec![]);
+
+        assert_eq!(
+            source.poll_event(),
+            Err(PlatformError::SourceFailed {
+                message: "raw input pump thread stopped".to_owned()
+            })
+        );
+        assert_eq!(
+            source.poll_event(),
+            Err(PlatformError::SourceFailed {
+                message: "raw input pump thread stopped".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn snapshot_may_run_ahead_without_announcing() {
+        let kb1 = enumerated(1, USB_A);
+        let kb2 = enumerated(2, ACPI);
+        let id1 = physical_id(&kb1);
+        let id2 = physical_id(&kb2);
+        let mut source = test_source(
+            vec![Ok(Some(RawSourceEvent::DevicesChanged))],
+            vec![
+                Ok(vec![enumerated(1, USB_A), enumerated(2, ACPI)]),
+                Ok(vec![enumerated(1, USB_A), enumerated(2, ACPI)]),
+            ],
+            vec![kb1],
+        );
+
+        // The snapshot sees both keyboards immediately…
+        assert_eq!(source.present_keyboards(), vec![id1.clone(), id2.clone()]);
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(KeyboardEvent::KeyboardAdded { keyboard_id: id1 }))
+        );
+        // …but the stream still announces the second keyboard itself.
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(KeyboardEvent::KeyboardAdded { keyboard_id: id2 }))
+        );
     }
 
     #[test]
