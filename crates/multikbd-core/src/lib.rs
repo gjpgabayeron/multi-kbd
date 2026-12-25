@@ -3,8 +3,9 @@
 //! Pure Rust: no GPUI, no Windows-only dependencies. Phase 2 defines
 //! the domain vocabulary ([`controller`], [`model`]), its validation
 //! rules ([`validation`]), and JSON persistence ([`persistence`]).
-//! Platform traits arrive in Phase 3 (T020) and the Emulation engine in
-//! Phase 4, both behind the traits defined here.
+//! Phase 3 adds the platform seam ([`platform`], T020): keyboard
+//! events and the Virtual Controller sink the Windows adapters
+//! implement and the Phase 4 Emulation engine consumes.
 
 #![deny(missing_docs)]
 
@@ -14,6 +15,9 @@ pub mod controller;
 pub mod model;
 /// JSON persistence in per-user app data (T018).
 pub mod persistence;
+/// Platform seam: keyboard events, event source, Virtual Controller
+/// sink, and classified platform errors (T020).
+pub mod platform;
 /// Overlap and structural validation (T017).
 pub mod validation;
 
@@ -23,4 +27,5 @@ pub use model::{
     SlotId,
 };
 pub use persistence::{ConfigStore, PersistenceError};
+pub use platform::{KeyboardEvent, KeyboardEventSource, PlatformError, VirtualControllerSink};
 pub use validation::ValidationError;
