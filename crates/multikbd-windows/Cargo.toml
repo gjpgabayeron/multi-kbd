@@ -7,9 +7,13 @@ rust-version.workspace = true
 description = "MultiKbd Windows platform adapters: Raw Input keyboards and ViGEmBus virtual controllers (Windows only)"
 license = "LicenseRef-AllRightsReserved"
 
-# Phase 1: only the spike examples consume these yet; the library adapters
-# land in Phase 3, when they move back to [dependencies].
-[target.'cfg(windows)'.dev-dependencies]
+[dependencies]
+multikbd-core = { path = "../multikbd-core" }
+
+# Real adapters (T021 ViGEmBus, T022 Raw Input), so both clients are
+# ordinary [dependencies] now; the crate-internal spikes stay as
+# examples consuming the same dependency edges.
+[target.'cfg(windows)'.dependencies]
 vigem-client = "=0.1.4"
 windows = { version = "=0.101.0", features = [
     "Win32_Foundation",
