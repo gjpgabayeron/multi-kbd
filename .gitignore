@@ -1,0 +1,10 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock stays tracked (application workspace) — never ignore it here.
+
+# Editor — shared VS Code settings are versioned; personal state is not
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
