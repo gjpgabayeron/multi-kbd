@@ -7,7 +7,9 @@ rust-version.workspace = true
 description = "MultiKbd pure-Rust domain core: Slots, Presets, Input Assignments, validation, persistence, emulation engine"
 license = "LicenseRef-AllRightsReserved"
 
-# No dependencies in Phase 1: the domain core is a stub so far.
-# serde (derive) + serde_json arrive with persistence in Phase 2,
-# pinned exactly at that time (candidates verified on crates.io during
-# Phase 1; see plan Progress — recheck before pinning).
+# Phase 2 persistence (T018). Pins are the candidates verified on
+# crates.io during Phase 1 (see plan Progress); exact pins because this
+# is an application workspace with a tracked lockfile.
+[dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.149"
