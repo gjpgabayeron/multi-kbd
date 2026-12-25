@@ -2678,6 +2678,7 @@ dependencies = [
 name = "multikbd-windows"
 version = "0.1.0"
 dependencies = [
+ "multikbd-core",
  "vigem-client",
  "windows 0.101.0",
 ]

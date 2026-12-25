@@ -7,10 +7,17 @@ rust-version.workspace = true
 description = "MultiKbd Windows platform adapters: Raw Input keyboards and ViGEmBus virtual controllers (Windows only)"
 license = "LicenseRef-AllRightsReserved"
 
-# Phase 1: only the spike examples consume these yet; the library adapters
-# land in Phase 3, when they move back to [dependencies].
-[target.'cfg(windows)'.dev-dependencies]
+[dependencies]
+multikbd-core = { path = "../multikbd-core" }
+
+# Phase 3 (T021): the ViGEmBus sink is a real library adapter now, so
+# the client it was spiked with in Phase 1 moves to [dependencies].
+[target.'cfg(windows)'.dependencies]
 vigem-client = "=0.1.4"
+
+# The `windows` crate is still consumed only by the Raw Input spike
+# example; it moves to [dependencies] with the T022 adapter.
+[target.'cfg(windows)'.dev-dependencies]
 windows = { version = "=0.101.0", features = [
     "Win32_Foundation",
     # Required: RegisterClassW/WNDCLASSW are gated behind Gdi in windows 0.101.

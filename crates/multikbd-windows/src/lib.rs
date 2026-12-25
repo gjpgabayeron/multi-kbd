@@ -1,7 +1,13 @@
 //! Windows platform adapters for MultiKbd.
 //!
-//! Raw Input keyboard enumeration/events and the ViGEmBus Virtual
-//! Controller sink will live here (Phase 3), behind the platform
-//! traits defined in `multikbd-core` (also Phase 3). Phase 1 ships
-//! only the spike examples under `examples/`.
-//! Windows-only by design (ADR-0002).
+//! Behind the platform traits defined in `multikbd-core` (Phase 3):
+//! the ViGEmBus Virtual Controller sink ([`vigem`], T021) is implemented
+//! here; Raw Input keyboard enumeration/events (T022) and the
+//! device-identity mapping (T023) follow. Windows-only by design
+//! (ADR-0002).
+
+#![deny(missing_docs)]
+
+/// ViGEmBus Virtual Controller sink (T021).
+#[cfg(windows)]
+pub mod vigem;
