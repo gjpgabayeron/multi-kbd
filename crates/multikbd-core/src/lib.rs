@@ -11,6 +11,9 @@
 
 /// Controller Functions and virtual report state (T015).
 pub mod controller;
+/// The Emulation engine: event routing and Virtual Controller
+/// lifecycle (T024–T026).
+pub mod engine;
 /// Slot, Preset, and Input Assignment models (T016).
 pub mod model;
 /// JSON persistence in per-user app data (T018).
@@ -22,6 +25,7 @@ pub mod platform;
 pub mod validation;
 
 pub use controller::{ButtonSet, ControllerFunction, ControllerReport, ControllerState};
+pub use engine::{EmulationEngine, EngineError};
 pub use model::{
     Configuration, InputAssignment, Key, PhysicalKeyboardId, Preset, PresetBinding, PresetId, Slot,
     SlotId,
