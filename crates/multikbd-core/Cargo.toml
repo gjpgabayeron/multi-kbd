@@ -2,10 +2,12 @@
 name = "multikbd-core"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 
 description = "MultiKbd pure-Rust domain core: Slots, Presets, Input Assignments, validation, persistence, emulation engine"
 license = "LicenseRef-AllRightsReserved"
 
-# No dependencies in Phase 1: the domain core is pure vocabulary so far.
-# serde (=1.0.228, derive) + serde_json (=1.0.149) arrive with persistence
-# in Phase 2 (versions verified on crates.io during Phase 1; see plan).
+# No dependencies in Phase 1: the domain core is a stub so far.
+# serde (derive) + serde_json arrive with persistence in Phase 2,
+# pinned exactly at that time (candidates verified on crates.io during
+# Phase 1; see plan Progress — recheck before pinning).

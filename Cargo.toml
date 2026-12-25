@@ -8,3 +8,8 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
+# GPUI (pinned in crates/multikbd-app/Cargo.toml) needs a recent rustc
+# (recorded in docs/implementation-plan.md Progress, T014). Enforced
+# fail-fast here so an older installed stable fails with a clear MSRV
+# error instead of an obscure feature error deep in GPUI's deps.
+rust-version = "1.101"

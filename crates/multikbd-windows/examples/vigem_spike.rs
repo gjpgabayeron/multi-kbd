@@ -17,8 +17,8 @@
 //! initially carried only the legacy 2016 `ScpVBus` driver that SCP-era
 //! tools bound to — the modern bus was installed to unblock this spike.)
 //!
-//! Manual verification while this runs (~6 s): the virtual pad appears in
-//! the Windows game-controllers panel (`joy.cpl`), the buttons/sticks/
+//! Manual verification while this runs (~6 s): the Virtual Controller
+//! appears in the Windows game-controllers panel (`joy.cpl`), the buttons/sticks/
 //! triggers animate, and the Device Disconnect sound plays on unplug.
 //! Exit code 0 means every stage PASSed.
 
@@ -72,11 +72,17 @@ fn main() {
 
     let plugged = target.plugin();
     check(
-        "plugin (virtual pad appears; play Device Connect sound)",
+        "plugin (Virtual Controller appears; play Device Connect sound)",
         &plugged,
     );
     if failures.get() > 0 {
         std::process::exit(1);
+    }
+    if target.is_attached() {
+        println!("[PASS] attached after plugin");
+    } else {
+        failures.set(failures.get() + 1);
+        println!("[FAIL] attached after plugin");
     }
 
     let ready = target.wait_ready();
@@ -87,7 +93,11 @@ fn main() {
     }
 
     match target.get_user_index() {
-        Ok(index) => println!("[PASS] user_index = {index} (expected 0..=3)"),
+        Ok(index) if index <= 3 => println!("[PASS] user_index = {index} (in 0..=3)"),
+        Ok(index) => {
+            failures.set(failures.get() + 1);
+            println!("[FAIL] user_index = {index} (out of range 0..=3)");
+        }
         Err(error) => {
             failures.set(failures.get() + 1);
             println!("[FAIL] user_index: {} ({})", classify(&error), error);
@@ -97,14 +107,24 @@ fn main() {
     // ~5 s of updates at 100 Hz: neutral first, then a slow circle on the
     // left stick, right stick mirrored, triggers breathing, and the A
     // button held for the middle stretch. Every update is checked and a
-    // single failure stops the sweep so the output stays readable.
+    // single failure stops the sweep so the output stays readable. The
+    // sweep is only checked if its loop actually ran: if the neutral
+    // update failed, that failure is already counted and must not be
+    // counted again as a sweep failure.
     let neutral = XGamepad::default();
-    let mut update_result = target.update(&neutral);
-    check("update (neutral)", &update_result);
+    let neutral_result = target.update(&neutral);
+    check("update (neutral)", &neutral_result);
+    // Pace the first back-to-back submit: two IOCTLs with no gap between
+    // them intermittently fail with ERROR_NO_MORE_ITEMS (259) in the
+    // client (observed at sweep iteration 1, ~15 µs after neutral).
+    std::thread::sleep(Duration::from_millis(10));
 
     let start = Instant::now();
     let sweep = Duration::from_secs(5);
-    while update_result.is_ok() && start.elapsed() < sweep {
+    let mut sweep_result: Option<Result<(), vigem_client::Error>> = None;
+    let mut iteration: u32 = 0;
+    while neutral_result.is_ok() && start.elapsed() < sweep {
+        iteration += 1;
         let t = start.elapsed().as_secs_f32();
         let angle = t * std::f32::consts::TAU / 4.0; // one revolution per 4 s
         let lx = (angle.cos() * 30_000.0) as i16;
@@ -112,7 +132,7 @@ fn main() {
         let trigger = ((t.sin() * 0.5 + 0.5) * 255.0) as u8;
         let held =
             start.elapsed() > Duration::from_secs(1) && start.elapsed() < Duration::from_secs(3);
-        let pad = XGamepad {
+        let state = XGamepad {
             buttons: if held {
                 XButtons!(A)
             } else {
@@ -125,19 +145,42 @@ fn main() {
             thumb_rx: -lx,
             thumb_ry: -ly,
         };
-        update_result = target.update(&pad);
+        let result = target.update(&state);
+        let failed = result.is_err();
+        if failed {
+            println!(
+                "[sweep] update failed at iteration {iteration}, elapsed {:?}, held={held}: {:?}",
+                start.elapsed(),
+                result
+            );
+        }
+        sweep_result = Some(result);
         std::thread::sleep(Duration::from_millis(10));
+        if failed {
+            break;
+        }
     }
-    check("update (5 s sweep, 100 Hz)", &update_result);
+    match &sweep_result {
+        Some(result) => check("update (5 s sweep, 100 Hz)", result),
+        None if neutral_result.is_ok() => {
+            println!("[SKIP] update (5 s sweep, 100 Hz) — loop never ran");
+        }
+        None => {}
+    }
 
-    // Leave the pad neutral before unplug (the same rule T025 requires of
-    // the real engine).
+    // Leave the Virtual Controller neutral before unplug (the same rule
+    // T025 requires of the real engine).
     let neutralised = target.update(&neutral);
     check("update (neutral before unplug)", &neutralised);
 
     let unplugged = target.unplug();
     check("unplug (Device Disconnect sound)", &unplugged);
-    println!("attached after unplug: {}", target.is_attached());
+    if unplugged.is_ok() && !target.is_attached() {
+        println!("[PASS] detached after unplug");
+    } else if unplugged.is_ok() {
+        failures.set(failures.get() + 1);
+        println!("[FAIL] detached after unplug (still attached)");
+    }
 
     if failures.get() == 0 {
         println!("T011 PASS — Xbox 360 target plugged in, updated, and unplugged.");

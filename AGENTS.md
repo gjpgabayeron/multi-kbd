@@ -2,10 +2,10 @@
 
 ## Project & stack
 
-- MultiKbd v1: a Windows-only Rust application turning one or more Physical Keyboards into up to four virtual Xbox 360 controllers via ViGEmBus, for local multiplayer in controller-supported games. Frontend is GPUI (pre-1.0, exact version pinned in `crates/multikbd-app/Cargo.toml`; the crates.io 0.3.0 split also needs `gpui_platform` at the same pin).
+- MultiKbd v1: a Windows-only Rust application turning one or more Physical Keyboards into up to four virtual Xbox 360 controllers via ViGEmBus, for local multiplayer in controller-supported games. Frontend is GPUI (pre-1.0, exact version pinned in `crates/multikbd-app/Cargo.toml`; the crates.io split also needs `gpui_platform` at the same pin).
 - Governing records: `docs/implementation-plan.md` (phases, tasks, gates), `GLOSSARY.md` (domain terms — use them exactly), `docs/adr/` (ADR-0001 GPUI pinned, ADR-0002 Windows/Xbox 360/ViGEmBus, ADR-0003 Raw Input observer-only). Do not silently diverge from these; amend the record first.
 - Crate layout (confirmed at T014, 2026-12-25): `crates/multikbd-core/` (pure Rust domain, no GPUI/Windows deps), `crates/multikbd-windows/` (Raw Input + ViGEmBus), `crates/multikbd-app/` (GPUI binary).
-- Version sources of truth: `rust-toolchain.toml` (stable channel), the crate `Cargo.toml` files / `Cargo.lock`. Name the file, do not restate version literals that will drift. GPUI 0.3.0 needs rustc ≥1.101 (see plan Progress, T014) — recheck that minimum when the toolchain or GPUI version moves.
+- Version sources of truth: `rust-toolchain.toml` (stable channel), the crate `Cargo.toml` files / `Cargo.lock`. Name the file, do not restate version literals that will drift. GPUI's minimum rustc is recorded in the plan Progress (T014) and enforced fail-fast via `workspace.package.rust-version` in the root `Cargo.toml` — recheck that minimum when the toolchain or GPUI version moves.
 - Personal-use project: no `LICENSE` (all rights reserved — recorded gap, revisit before any public release). Remote `origin` is `github.com/gjpgabayeron/multi-kbd`; development is trunk-based on `main`.
 
 ## Commands
@@ -20,7 +20,7 @@ cargo build --release                                     # release build
 cog check                                                 # Conventional Commits check
 ```
 
-CI (`.github/workflows/rust.yml`, GitHub Actions on `windows-latest`) mirrors the cargo commands above. If a command here and the workflow ever disagree, fix the doc — CI must mirror locally verified commands.
+CI (`.github/workflows/rust.yml`, GitHub Actions on `windows-latest`) mirrors the cargo commands above. `cog check` is a local-only gate for now: it is not wired into CI (no verified fast install route checked yet; the deferral is recorded in the plan Progress). If a command here and the workflow ever disagree, fix the doc — CI must mirror locally verified commands.
 
 ## Working rules
 

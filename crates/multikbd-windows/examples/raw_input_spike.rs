@@ -1,13 +1,14 @@
 //! T012 spike (and T013 observation support): prove Raw Input can
 //! distinguish two Physical Keyboards by device, and that events keep
 //! arriving with `RIDEV_INPUTSINK` while the app has no visible/focused
-//! window — here the sink is a message-only window, so background and
-//! minimised receipt is the only mode this spike ever runs in.
+//! window. The sink here is a message-only window, which proves
+//! background/unfocused delivery; literal minimised-visible-window
+//! receipt is deferred to T031 (plan Phase 4).
 //!
 //! Run it, then:
 //! 1. Press keys on each keyboard — every `[input]` line names the exact
 //!    device handle it came from. Two keyboards => two device handles.
-//! 2. Focus another window / minimise everything — input must keep
+//! 2. Focus another window / background everything — input must keep
 //!    logging (INPUTSINK delivery does not need focus).
 //! 3. Unplug and replug a keyboard (for T013): `[device-change]` lines
 //!    re-enumerate live. Compare the device name and handle before and
@@ -21,6 +22,7 @@
 
 use std::ffi::c_void;
 use std::io::Write;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Flush stdout now: when redirected to a file it may block-buffer, and a
 /// `process::exit` / kill would lose the log. Spikes must log reliably.
@@ -34,16 +36,16 @@ use windows::Win32::System::Console::{
     SetConsoleCtrlHandler,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::{
-    GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, HRAWINPUT, RAWINPUT,
-    RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RID_DEVICE_INFO, RID_INPUT,
-    RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDI_DEVICEINFO, RIDI_DEVICENAME, RIM_TYPEKEYBOARD,
-    RegisterRawInputDevices,
+    GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, HRAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTDEVICELIST, RAWINPUTHEADER, RAWKEYBOARD, RID_DEVICE_INFO, RID_INPUT, RIDEV_DEVNOTIFY,
+    RIDEV_INPUTSINK, RIDI_DEVICEINFO, RIDI_DEVICENAME, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
-    PostQuitMessage, RegisterClassW, TranslateMessage, UnregisterClassW, WM_DESTROY,
-    WM_DEVICECHANGE, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WNDCLASSW,
+    PostQuitMessage, PostThreadMessageW, RegisterClassW, TranslateMessage, UnregisterClassW,
+    WM_DESTROY, WM_DEVICECHANGE, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_QUIT, WNDCLASSW,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -53,6 +55,12 @@ const RI_KEY_BREAK: u16 = 0x0001;
 const VK_ESCAPE: u16 = 0x1B;
 /// `GetRawInput*` failure return.
 const FAILURE: u32 = u32::MAX;
+
+/// Main (message-loop) thread id, captured at startup so the console
+/// control handler — which runs on a system-created thread — can wake
+/// the loop with `PostThreadMessageW(WM_QUIT)`; `PostQuitMessage` from
+/// the handler thread would target the wrong queue.
+static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Debug)]
 struct DeviceInfo {
@@ -74,14 +82,26 @@ fn device_name(handle: HANDLE) -> String {
         // `cb` is documented in bytes, but RIDI_DEVICENAME has a long-
         // standing character-count quirk — size with generous slack and
         // pass the real buffer size; an undersized buffer corrupts the heap.
+        // If the read still fails (name longer than the slack), the API
+        // reports the required size in `cb_buf`: resize and retry once.
         let mut buf = vec![0u16; (cb / 2) as usize + 64];
         let mut cb_buf = (buf.len() * 2) as u32;
-        let got = GetRawInputDeviceInfoW(
+        let mut got = GetRawInputDeviceInfoW(
             Some(handle),
             RIDI_DEVICENAME,
             Some(buf.as_mut_ptr().cast::<c_void>()),
             &mut cb_buf,
         );
+        if got == FAILURE {
+            buf = vec![0u16; (cb_buf / 2) as usize + 64];
+            cb_buf = (buf.len() * 2) as u32;
+            got = GetRawInputDeviceInfoW(
+                Some(handle),
+                RIDI_DEVICENAME,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                &mut cb_buf,
+            );
+        }
         if got == FAILURE {
             return format!("<name read failed: {}>", std::io::Error::last_os_error());
         }
@@ -195,14 +215,14 @@ fn handle_input(lparam: LPARAM) {
             return;
         }
         let mut buf = vec![0u8; size as usize];
-        let got = GetRawInputData(
+        let bytes_read = GetRawInputData(
             hraw,
             RID_INPUT,
             Some(buf.as_mut_ptr().cast::<c_void>()),
             &mut size,
             header_size,
         );
-        if got == FAILURE {
+        if bytes_read == FAILURE {
             eprintln!(
                 "[input] GetRawInputData(data) failed: {}",
                 std::io::Error::last_os_error()
@@ -210,16 +230,30 @@ fn handle_input(lparam: LPARAM) {
             return;
         }
         // `buf` is byte-aligned only, so copy the structs out unaligned.
-        let raw = std::ptr::read_unaligned(buf.as_ptr().cast::<RAWINPUT>());
-        let device = raw.header.hDevice.0 as usize;
-        if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+        // Read the header and the keyboard payload at their own sizes:
+        // `RAWINPUT` is larger than a keyboard payload (its union holds
+        // the 24-byte `RAWMOUSE`), so reading it whole would overread
+        // past this buffer on every keyboard event.
+        if buf.len() < size_of::<RAWINPUTHEADER>() {
+            eprintln!("[input] short raw-input buffer: {} byte(s)", buf.len());
+            return;
+        }
+        let header = std::ptr::read_unaligned(buf.as_ptr().cast::<RAWINPUTHEADER>());
+        let device = header.hDevice.0 as usize;
+        if header.dwType != RIM_TYPEKEYBOARD.0 {
             println!(
                 "[input] device=0x{device:x} non-keyboard type={}",
-                raw.header.dwType
+                header.dwType
             );
             return;
         }
-        let keyboard = raw.data.keyboard;
+        let keyboard_offset = size_of::<RAWINPUTHEADER>();
+        if buf.len() < keyboard_offset + size_of::<RAWKEYBOARD>() {
+            eprintln!("[input] short keyboard payload: {} byte(s)", buf.len());
+            return;
+        }
+        let keyboard =
+            std::ptr::read_unaligned(buf.as_ptr().add(keyboard_offset).cast::<RAWKEYBOARD>());
         let direction = if keyboard.Flags & RI_KEY_BREAK != 0 {
             "up"
         } else {
@@ -283,8 +317,17 @@ unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
         match kind {
             CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
             | CTRL_SHUTDOWN_EVENT => {
-                PostQuitMessage(0);
-                BOOL(1)
+                // This handler runs on a system-created thread;
+                // PostQuitMessage would target that thread's queue, not
+                // the message loop. Post WM_QUIT to the main thread.
+                let thread_id = MAIN_THREAD_ID.load(Ordering::Relaxed);
+                if thread_id != 0
+                    && PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok()
+                {
+                    BOOL(1)
+                } else {
+                    BOOL(0)
+                }
             }
             _ => BOOL(0),
         }
@@ -292,6 +335,8 @@ unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
 }
 
 fn main() {
+    MAIN_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+
     // Wide class name, kept alive in this frame for register/create/
     // unregister.
     let class_name: Vec<u16> = "MultiKbdRawInputSpike\0".encode_utf16().collect();
@@ -368,7 +413,7 @@ fn main() {
     }
 
     println!(
-        "Press keys on each keyboard (device handle must differ). Minimise/background the console — events must continue. Press Esc or Ctrl+C to quit."
+        "Press keys on each keyboard (device handle must differ). Background the console — events must continue. Press Esc or Ctrl+C to quit."
     );
 
     let mut msg = MSG::default();

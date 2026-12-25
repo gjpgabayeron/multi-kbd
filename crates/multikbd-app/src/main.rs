@@ -1,6 +1,7 @@
 //! T010 spike: prove a pinned GPUI window creates, minimises, and
-//! closes on Windows. Manual check: launch, minimise to taskbar,
-//! restore, close — the process must exit cleanly on close.
+//! closes on Windows. Verified 2026-12-25 by an automated lifecycle
+//! check (launch, minimise/restore via Win32, close — clean exit 0).
+//! Manual check: launch, minimise to taskbar, restore, close.
 
 use gpui::{
     App, AppContext, Bounds, Context, IntoElement, ParentElement, Render, SharedString, Styled,
@@ -27,8 +28,9 @@ impl Render for HelloWorld {
 }
 
 fn main() {
-    // gpui 0.3.0 idiom (crates.io hello_world example): the platform
-    // application comes from the companion `gpui_platform` crate.
+    // Pinned-GPUI idiom (crates.io hello_world example; version pin in
+    // this crate's Cargo.toml): the platform application comes from
+    // the companion `gpui_platform` crate.
     application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(640.0), px(400.0)), cx);
         let options = WindowOptions {
