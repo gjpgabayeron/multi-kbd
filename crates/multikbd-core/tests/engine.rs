@@ -77,6 +77,19 @@ fn two_keyboard_config() -> Configuration {
     )
 }
 
+/// Slot 1 fed by kb1 through the main Preset; the rest unassigned.
+fn one_keyboard_config() -> Configuration {
+    config(
+        vec![
+            assigned(SlotId::ALL[0], Some("kb1"), "main"),
+            Slot::unassigned(SlotId::ALL[1]),
+            Slot::unassigned(SlotId::ALL[2]),
+            Slot::unassigned(SlotId::ALL[3]),
+        ],
+        vec![main_preset()],
+    )
+}
+
 fn down(keyboard: &str, key: Key) -> KeyboardEvent {
     KeyboardEvent::KeyDown {
         keyboard_id: kb(keyboard),
@@ -120,14 +133,14 @@ enum Call {
 
 /// A fake Virtual Controller sink modelling the trait contract:
 /// injected errors take precedence over lifecycle guards, a failed
-/// plug/unplug leaves the plug state unchanged, and a one-shot
-/// transient update failure can be armed.
+/// plug/unplug leaves the plug state unchanged, and a counted number
+/// of transient update failures can be armed.
 struct RecordingSink {
     calls: Rc<RefCell<Vec<Call>>>,
     plugged: Vec<SlotId>,
     plug_errors: BTreeMap<SlotId, PlatformError>,
     update_errors: BTreeMap<SlotId, PlatformError>,
-    fail_next_update_transiently: bool,
+    transient_update_failures: usize,
     unplug_error: Option<PlatformError>,
 }
 
@@ -138,7 +151,7 @@ impl RecordingSink {
             plugged: Vec::new(),
             plug_errors: BTreeMap::new(),
             update_errors: BTreeMap::new(),
-            fail_next_update_transiently: false,
+            transient_update_failures: 0,
             unplug_error: None,
         }
     }
@@ -159,8 +172,8 @@ impl VirtualControllerSink for RecordingSink {
 
     fn update(&mut self, slot: SlotId, report: ControllerReport) -> Result<(), PlatformError> {
         self.calls.borrow_mut().push(Call::Update(slot, report));
-        if self.fail_next_update_transiently {
-            self.fail_next_update_transiently = false;
+        if self.transient_update_failures > 0 {
+            self.transient_update_failures -= 1;
             return Err(PlatformError::UpdateFailed {
                 slot,
                 message: "transient bus error 259".to_owned(),
@@ -545,21 +558,17 @@ fn unbound_unassigned_and_repeated_events_produce_no_reports() {
 }
 
 #[test]
-fn transient_update_failure_is_swallowed_and_retried_on_next_event() {
+fn transient_update_failure_is_retried_within_the_same_event() {
     let (mut engine, log) = started(two_keyboard_config());
     let slot0 = SlotId::ALL[0];
-    engine.sink_mut().fail_next_update_transiently = true;
+    engine.sink_mut().transient_update_failures = 1;
 
-    // The submit is dropped transiently; the engine stays running
-    // and reports the failure to no one, per the sink contract.
+    // The submit is dropped transiently; the engine retries within
+    // the same push and stays running, per the sink contract.
     engine
         .handle_event(&down("kb1", Key::KeyJ))
         .expect("transient");
     assert!(engine.is_running());
-
-    // The next event (here an auto-repeat of the same key) retries
-    // the not-yet-accepted report instead of deduplicating it away.
-    engine.handle_event(&down("kb1", Key::KeyJ)).expect("retry");
     assert_eq!(
         calls(&log),
         vec![
@@ -568,6 +577,12 @@ fn transient_update_failure_is_swallowed_and_retried_on_next_event() {
         ]
     );
     assert_eq!(engine.report(slot0), held(&[F::A]));
+
+    // Once accepted, a repeat of the same key deduplicates away.
+    engine
+        .handle_event(&down("kb1", Key::KeyJ))
+        .expect("repeat");
+    assert_eq!(calls(&log).len(), 2);
 }
 
 // ---------- stuck-input safety (T025) ----------
@@ -918,4 +933,349 @@ fn events_pumped_from_a_fake_source_reach_the_sink_and_source_failure_is_classif
     );
     assert!(engine.is_running());
     assert_eq!(engine.report(slot0), held(&[F::LeftStickUp]));
+}
+
+// ---------- state-machine audit cycle 1 (SM-003, SM-005) ----------
+
+fn transient_error(slot: SlotId) -> EngineError {
+    EngineError::Platform(PlatformError::UpdateFailed {
+        slot,
+        message: "transient bus error 259".to_owned(),
+        transient: true,
+    })
+}
+
+#[test]
+fn removal_neutral_transient_failure_is_retried_within_the_removal_event() {
+    let (mut engine, log) = started(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.handle_event(&down("kb1", Key::KeyJ)).expect("route");
+    clear(&log);
+    engine.sink_mut().transient_update_failures = 1;
+
+    // No further event for this keyboard is guaranteed after
+    // removal, so the neutral report must land during the removal
+    // event itself (SM-003).
+    engine.handle_event(&removed("kb1")).expect("removal");
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+        ]
+    );
+    assert_eq!(engine.report(slot0), ControllerReport::NEUTRAL);
+}
+
+#[test]
+fn removal_neutral_transient_failure_exhausting_retries_fails_the_slot_and_surfaces_the_error() {
+    let (mut engine, log) = started(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.handle_event(&down("kb1", Key::KeyJ)).expect("route");
+    clear(&log);
+    engine.sink_mut().transient_update_failures = 3;
+
+    // Bounded retries exhaust: the Slot is marked failed and the
+    // error surfaces instead of the drop being swallowed silently.
+    assert_eq!(
+        engine.handle_event(&removed("kb1")),
+        Err(transient_error(slot0))
+    );
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+        ]
+    );
+    assert_eq!(engine.report(slot0), ControllerReport::NEUTRAL);
+    assert!(engine.is_running());
+    assert!(engine.is_plugged(slot0));
+
+    // While failed, keys still track internally but nothing is
+    // submitted to the sink.
+    engine.handle_event(&added("kb1")).expect("re-added");
+    engine
+        .handle_event(&down("kb1", Key::KeyJ))
+        .expect("tracked");
+    assert_eq!(calls(&log).len(), 3);
+    assert_eq!(engine.report(slot0), held(&[F::A]));
+
+    // Stop unplugs the stuck Virtual Controller without a neutral
+    // submit to the failed Slot.
+    clear(&log);
+    engine.stop().expect("stop");
+    assert_eq!(calls(&log), vec![Call::Unplug(slot0)]);
+}
+
+#[test]
+fn start_neutral_transient_failure_is_retried_and_start_succeeds() {
+    let (mut engine, log) = engine(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.sink_mut().transient_update_failures = 1;
+
+    engine.start().expect("start");
+    assert!(engine.is_running());
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Plug(slot0),
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+        ]
+    );
+}
+
+#[test]
+fn start_initial_neutral_non_transient_failure_rolls_back_the_slot() {
+    let (mut engine, log) = engine(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.sink_mut().update_errors.insert(
+        slot0,
+        PlatformError::UpdateFailed {
+            slot: slot0,
+            message: "target gone".to_owned(),
+            transient: false,
+        },
+    );
+
+    assert_eq!(
+        engine.start(),
+        Err(EngineError::Platform(PlatformError::UpdateFailed {
+            slot: slot0,
+            message: "target gone".to_owned(),
+            transient: false,
+        }))
+    );
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Plug(slot0),
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Unplug(slot0),
+        ]
+    );
+    assert!(!engine.is_running());
+    assert!(!engine.is_plugged(slot0));
+}
+
+#[test]
+fn stop_can_be_retried_after_a_failed_stop() {
+    let (mut engine, log) = started(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.sink_mut().unplug_error = Some(PlatformError::UnplugFailed {
+        slot: slot0,
+        message: "unplug stuck".to_owned(),
+    });
+
+    assert_eq!(
+        engine.stop(),
+        Err(EngineError::Platform(PlatformError::UnplugFailed {
+            slot: slot0,
+            message: "unplug stuck".to_owned(),
+        }))
+    );
+    assert!(!engine.is_running());
+    assert!(engine.is_plugged(slot0));
+
+    engine.sink_mut().unplug_error = None;
+    clear(&log);
+    engine.stop().expect("stop retry");
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Unplug(slot0),
+        ]
+    );
+    assert!(!engine.is_plugged(slot0));
+}
+
+#[test]
+fn restart_after_failed_stop_with_the_same_assignment_sends_neutral_without_replugging() {
+    let (mut engine, log) = started(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.handle_event(&down("kb1", Key::KeyJ)).expect("route");
+    engine.sink_mut().unplug_error = Some(PlatformError::UnplugFailed {
+        slot: slot0,
+        message: "unplug stuck".to_owned(),
+    });
+    engine.stop().expect_err("stop fails at unplug");
+    assert!(!engine.is_running());
+    assert!(engine.is_plugged(slot0));
+
+    // The Slot is still assigned: restart reuses the live Virtual
+    // Controller, resets its confirmed report, and re-sends neutral.
+    engine.sink_mut().unplug_error = None;
+    clear(&log);
+    engine.start().expect("restart");
+    assert_eq!(
+        calls(&log),
+        vec![Call::Update(slot0, ControllerReport::NEUTRAL)]
+    );
+    assert!(engine.is_running());
+
+    engine
+        .handle_event(&down("kb1", Key::KeyJ))
+        .expect("routing resumes");
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Update(slot0, held(&[F::A])),
+        ]
+    );
+}
+
+#[test]
+fn start_fails_when_cleanup_of_a_leftover_cannot_unplug_and_stop_remains_the_retry() {
+    let (mut engine, log) = started(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.sink_mut().unplug_error = Some(PlatformError::UnplugFailed {
+        slot: slot0,
+        message: "unplug stuck".to_owned(),
+    });
+    engine.stop().expect_err("stop fails at unplug");
+    assert!(engine.is_plugged(slot0));
+
+    // Reconfigure away while stopped: the leftover Virtual
+    // Controller now belongs to an unassigned Slot and start must
+    // remove it before plugging anything.
+    assert!(engine.set_configuration(Configuration::default()));
+    clear(&log);
+    assert_eq!(
+        engine.start(),
+        Err(EngineError::Platform(PlatformError::UnplugFailed {
+            slot: slot0,
+            message: "unplug stuck".to_owned(),
+        }))
+    );
+    assert_eq!(calls(&log), vec![Call::Unplug(slot0)]);
+    assert!(!engine.is_running());
+    assert!(engine.is_plugged(slot0));
+
+    engine.sink_mut().unplug_error = None;
+    clear(&log);
+    engine.stop().expect("stop retry");
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Unplug(slot0),
+        ]
+    );
+    assert!(!engine.is_plugged(slot0));
+}
+
+#[test]
+fn start_rollback_unplug_failure_leaves_the_slot_plugged_for_stop_retry() {
+    let (mut engine, log) = engine(two_keyboard_config());
+    let (slot0, slot1) = (SlotId::ALL[0], SlotId::ALL[1]);
+    engine.sink_mut().plug_errors.insert(
+        slot1,
+        PlatformError::PlugFailed {
+            slot: slot1,
+            message: "no bus".to_owned(),
+        },
+    );
+    engine.sink_mut().unplug_error = Some(PlatformError::UnplugFailed {
+        slot: slot0,
+        message: "unplug stuck".to_owned(),
+    });
+
+    // The original plug error is returned; the failed rollback
+    // unplug leaves Slot 1 plugged (StoppedLeftover) for stop.
+    assert_eq!(
+        engine.start(),
+        Err(EngineError::Platform(PlatformError::PlugFailed {
+            slot: slot1,
+            message: "no bus".to_owned(),
+        }))
+    );
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Plug(slot0),
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Plug(slot1),
+            Call::Unplug(slot0),
+        ]
+    );
+    assert!(!engine.is_running());
+    assert!(engine.is_plugged(slot0));
+
+    engine.sink_mut().unplug_error = None;
+    clear(&log);
+    engine.stop().expect("stop retry");
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Unplug(slot0),
+        ]
+    );
+    assert!(!engine.is_plugged(slot0));
+}
+
+#[test]
+fn stop_swallows_a_transient_neutral_failure_before_unplug() {
+    let (mut engine, log) = started(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.handle_event(&down("kb1", Key::KeyJ)).expect("route");
+    clear(&log);
+    engine.sink_mut().transient_update_failures = 1;
+
+    // Stop submits neutral once; a transient drop there is moot
+    // because the unplug that follows removes the Virtual
+    // Controller entirely.
+    engine.stop().expect("stop");
+    assert_eq!(
+        calls(&log),
+        vec![
+            Call::Update(slot0, ControllerReport::NEUTRAL),
+            Call::Unplug(slot0),
+        ]
+    );
+    assert!(!engine.is_plugged(slot0));
+}
+
+#[test]
+fn removal_of_a_failed_slots_keyboard_clears_its_state_without_reporting() {
+    let (mut engine, log) = started(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.sink_mut().update_errors.insert(
+        slot0,
+        PlatformError::UpdateFailed {
+            slot: slot0,
+            message: "target gone".to_owned(),
+            transient: false,
+        },
+    );
+    engine
+        .handle_event(&down("kb1", Key::KeyJ))
+        .expect_err("non-transient failure");
+    assert_eq!(engine.report(slot0), held(&[F::A]));
+
+    engine.sink_mut().update_errors.clear();
+    clear(&log);
+    engine.handle_event(&removed("kb1")).expect("removal");
+    assert_eq!(calls(&log), vec![]);
+    assert_eq!(engine.report(slot0), ControllerReport::NEUTRAL);
+}
+
+#[test]
+fn events_including_removal_are_ignored_after_stop() {
+    let (mut engine, log) = started(one_keyboard_config());
+    let slot0 = SlotId::ALL[0];
+    engine.handle_event(&down("kb1", Key::KeyJ)).expect("route");
+    engine.stop().expect("stop");
+    clear(&log);
+
+    engine.handle_event(&removed("kb1")).expect("ignored");
+    engine
+        .handle_event(&down("kb1", Key::KeyJ))
+        .expect("ignored");
+    assert_eq!(calls(&log), vec![]);
+    assert_eq!(engine.report(slot0), ControllerReport::NEUTRAL);
 }

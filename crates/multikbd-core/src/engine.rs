@@ -23,7 +23,12 @@
 //! unplug. Reports are complete state, and the engine only forwards a
 //! report when it differs from the last one the sink accepted, so
 //! hardware auto-repeat produces no redundant submits while a dropped
-//! transient submit is retried by the next event.
+//! transient submit is retried a bounded number of times within the
+//! same push. On the removal path — where no further event from the
+//! removed keyboard will ever retry it — exhausted retries mark the
+//! Slot failed and surface the error, so the caller can stop (whose
+//! unplug removes the stuck Virtual Controller) instead of leaving
+//! held input displayed silently.
 //!
 //! Lifecycle (T026): [`start`](EmulationEngine::start) plugs exactly
 //! the assigned Slots (an Input Assignment with a Physical Keyboard
@@ -85,6 +90,22 @@ const fn slot_index(slot: SlotId) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Total submit attempts for one forwarded report, transient failures
+/// included. Reports are complete state, so re-submitting the same
+/// report is idempotent; the bound keeps a persistently transient
+/// sink from turning one event into a hang.
+const MAX_TRANSIENT_ATTEMPTS: usize = 3;
+
+/// What forwarding one Slot's current report came to.
+enum PushOutcome {
+    /// The sink accepted the report, or nothing needed sending (the
+    /// report was already accepted, or the Slot is unplugged/failed).
+    Sent,
+    /// Transient failures exhausted the bounded retries without an
+    /// acceptance; `last_sent` is unchanged, so a later push retries.
+    TransientDropped(PlatformError),
 }
 
 /// The Emulation engine: keyboard-event routing plus the Virtual
@@ -246,10 +267,13 @@ impl<S: VirtualControllerSink> EmulationEngine<S> {
             // explicitly: an assigned-but-absent keyboard then reads
             // neutral everywhere, and `last_sent` records the truth
             // the dedupe in `push_report` relies on. A transient
-            // failure here is not fatal (the next push retries); a
-            // non-transient one fails the start with full rollback.
+            // failure here is not fatal even after the bounded retries
+            // inside `push_report` (a freshly plugged controller reads
+            // neutral by default and `last_sent` stays `None`, so the
+            // next push retries); a non-transient one fails the start
+            // with full rollback.
             match self.push_report(slot) {
-                Ok(()) => plugged_now.push(slot),
+                Ok(PushOutcome::Sent | PushOutcome::TransientDropped(_)) => plugged_now.push(slot),
                 Err(error) => {
                     plugged_now.push(slot);
                     self.rollback(&plugged_now);
@@ -329,8 +353,12 @@ impl<S: VirtualControllerSink> EmulationEngine<S> {
     /// Returns the first non-transient platform failure encountered
     /// (the affected Slot is then marked failed and receives no
     /// further reports; other Slots keep routing). Transient update
-    /// failures are swallowed per the sink contract: reports are
-    /// complete state, so the next event retries the current one.
+    /// failures are retried a bounded number of times within the same
+    /// push (reports are complete state, so re-submitting is safe);
+    /// if still dropped on a key path they are swallowed and the next
+    /// event retries the current report, while on the removal path an
+    /// exhausted transient marks the Slot failed and is surfaced —
+    /// no further event from a removed keyboard can retry it.
     pub fn handle_event(&mut self, event: &KeyboardEvent) -> Result<(), EngineError> {
         if !self.running {
             return Ok(());
@@ -375,29 +403,48 @@ impl<S: VirtualControllerSink> EmulationEngine<S> {
     }
 
     /// Forward `slot`'s current report if it differs from the last
-    /// report the sink accepted. Transient failures are swallowed
-    /// (leaving `last_sent` untouched so the next push retries); any
+    /// report the sink accepted. Transient failures are retried
+    /// immediately, up to [`MAX_TRANSIENT_ATTEMPTS`] total attempts,
+    /// because no later event is guaranteed to target this Slot
+    /// again (after a removal, provably none will for a while). If
+    /// every attempt is transiently dropped, `last_sent` is left
+    /// untouched so a later push retries, and the caller decides
+    /// what exhaustion means for its path (see `handle_event`). Any
     /// other failure marks the Slot failed and is returned.
-    fn push_report(&mut self, slot: SlotId) -> Result<(), EngineError> {
+    fn push_report(&mut self, slot: SlotId) -> Result<PushOutcome, EngineError> {
         let index = slot_index(slot).expect("SlotId::ALL is in range");
         if !self.plugged[index] || self.failed[index] {
-            return Ok(());
+            return Ok(PushOutcome::Sent);
         }
         let report = self.states[index].report();
         if self.last_sent[index] == Some(report) {
-            return Ok(());
+            return Ok(PushOutcome::Sent);
         }
-        match self.sink.update(slot, report) {
-            Ok(()) => {
-                self.last_sent[index] = Some(report);
-                Ok(())
-            }
-            Err(PlatformError::UpdateFailed {
-                transient: true, ..
-            }) => Ok(()),
-            Err(error) => {
-                self.failed[index] = true;
-                Err(EngineError::Platform(error))
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self.sink.update(slot, report) {
+                Ok(()) => {
+                    self.last_sent[index] = Some(report);
+                    return Ok(PushOutcome::Sent);
+                }
+                Err(error) => {
+                    let transient = matches!(
+                        error,
+                        PlatformError::UpdateFailed {
+                            transient: true,
+                            ..
+                        }
+                    );
+                    if transient && attempts < MAX_TRANSIENT_ATTEMPTS {
+                        continue;
+                    }
+                    if transient {
+                        return Ok(PushOutcome::TransientDropped(error));
+                    }
+                    self.failed[index] = true;
+                    return Err(EngineError::Platform(error));
+                }
             }
         }
     }
@@ -468,10 +515,26 @@ impl<S: VirtualControllerSink> EmulationEngine<S> {
             }
             let index = slot_index(slot).expect("SlotId::ALL is in range");
             self.states[index].clear();
-            if let Err(error) = self.push_report(slot)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
+            match self.push_report(slot) {
+                Ok(PushOutcome::Sent) => {}
+                Ok(PushOutcome::TransientDropped(error)) => {
+                    // The neutral report could not be delivered even
+                    // after bounded retries, and no further event from
+                    // the removed keyboard will retry it: the Virtual
+                    // Controller may still be showing held input.
+                    // Mark the Slot failed (stopping further reports)
+                    // and surface the error so the caller can stop —
+                    // the unplug in `stop` removes the stuck controller.
+                    self.failed[index] = true;
+                    if first_error.is_none() {
+                        first_error = Some(EngineError::Platform(error));
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
         }
         match first_error {
