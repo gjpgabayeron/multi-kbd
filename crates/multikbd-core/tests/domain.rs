@@ -196,6 +196,151 @@ fn state_press_release_cycle_updates_held_functions() {
     assert!(!state.is_held(F::Start));
 }
 
+#[test]
+fn each_button_function_sets_exactly_its_bit() {
+    for (function, bit) in [
+        (F::A, ButtonSet::A),
+        (F::B, ButtonSet::B),
+        (F::X, ButtonSet::X),
+        (F::Y, ButtonSet::Y),
+        (F::LeftBumper, ButtonSet::LEFT_SHOULDER),
+        (F::RightBumper, ButtonSet::RIGHT_SHOULDER),
+        (F::Back, ButtonSet::BACK),
+        (F::Start, ButtonSet::START),
+        (F::LeftStickPress, ButtonSet::LEFT_THUMB),
+        (F::RightStickPress, ButtonSet::RIGHT_THUMB),
+    ] {
+        assert_eq!(
+            ControllerReport::from_held_functions([function]).buttons,
+            bit
+        );
+    }
+}
+
+#[test]
+fn right_trigger_reports_full_press_and_released_trigger_reports_zero() {
+    let mut state = ControllerState::new();
+    state.press(F::RightTrigger);
+    assert_eq!(
+        state.report().right_trigger,
+        ControllerReport::TRIGGER_FULL_PRESS
+    );
+    assert_eq!(state.report().left_trigger, 0);
+    state.release(F::RightTrigger);
+    assert_eq!(state.report().right_trigger, 0);
+}
+
+#[test]
+fn remaining_stick_directions_report_full_deflection() {
+    assert_eq!(
+        ControllerReport::from_held_functions([F::LeftStickRight]).left_stick_x,
+        ControllerReport::AXIS_MAX
+    );
+    assert_eq!(
+        ControllerReport::from_held_functions([F::LeftStickLeft]).left_stick_x,
+        ControllerReport::AXIS_MIN
+    );
+    assert_eq!(
+        ControllerReport::from_held_functions([F::RightStickRight]).right_stick_x,
+        ControllerReport::AXIS_MAX
+    );
+    let right_up = ControllerReport::from_held_functions([F::RightStickUp]);
+    assert_eq!(right_up.right_stick_y, ControllerReport::AXIS_MAX);
+    assert_eq!(right_up.right_stick_x, 0);
+    assert_eq!(
+        ControllerReport::from_held_functions([F::RightStickDown]).right_stick_y,
+        ControllerReport::AXIS_MIN
+    );
+}
+
+#[test]
+fn opposing_right_stick_directions_cancel_to_neutral() {
+    let report = ControllerReport::from_held_functions([
+        F::RightStickLeft,
+        F::RightStickRight,
+        F::RightStickUp,
+        F::RightStickDown,
+    ]);
+    assert_eq!(report.right_stick_x, 0);
+    assert_eq!(report.right_stick_y, 0);
+}
+
+#[test]
+fn remaining_single_dpad_directions_set_their_bits() {
+    for (function, bit) in [
+        (F::DPadUp, ButtonSet::DPAD_UP),
+        (F::DPadDown, ButtonSet::DPAD_DOWN),
+        (F::DPadLeft, ButtonSet::DPAD_LEFT),
+    ] {
+        assert_eq!(
+            ControllerReport::from_held_functions([function]).buttons,
+            bit
+        );
+    }
+}
+
+#[test]
+fn opposing_horizontal_dpad_directions_cancel() {
+    let report = ControllerReport::from_held_functions([F::DPadLeft, F::DPadRight]);
+    assert!(!report.buttons.contains(ButtonSet::DPAD_LEFT));
+    assert!(!report.buttons.contains(ButtonSet::DPAD_RIGHT));
+}
+
+#[test]
+fn state_duplicate_press_is_idempotent_until_single_release() {
+    let mut state = ControllerState::new();
+    state.press(F::A);
+    state.press(F::A);
+    assert!(state.is_held(F::A));
+    assert_eq!(state.held_count(), 1);
+    state.release(F::A);
+    assert!(!state.is_held(F::A));
+    assert_eq!(
+        ControllerReport::from_held_functions([F::A, F::A]).buttons,
+        ButtonSet::A
+    );
+}
+
+#[test]
+fn state_releasing_one_opposing_direction_restores_the_other() {
+    let mut state = ControllerState::new();
+    state.press(F::LeftStickLeft);
+    state.press(F::LeftStickRight);
+    assert_eq!(state.report().left_stick_x, 0);
+    state.release(F::LeftStickRight);
+    assert_eq!(state.report().left_stick_x, ControllerReport::AXIS_MIN);
+    state.press(F::DPadUp);
+    state.press(F::DPadDown);
+    assert!(!state.report().buttons.contains(ButtonSet::DPAD_UP));
+    state.release(F::DPadDown);
+    assert!(state.report().buttons.contains(ButtonSet::DPAD_UP));
+}
+
+#[test]
+fn state_clear_on_empty_state_is_harmless_and_press_after_clear_works() {
+    let mut state = ControllerState::new();
+    state.clear();
+    assert_eq!(state.report(), ControllerReport::NEUTRAL);
+    state.press(F::B);
+    assert_eq!(state.report().buttons, ButtonSet::B);
+    state.clear();
+    assert_eq!(state.report(), ControllerReport::NEUTRAL);
+}
+
+#[test]
+fn state_default_matches_new_and_counts_multiple_held_functions() {
+    assert_eq!(ControllerState::default(), ControllerState::new());
+    let mut state = ControllerState::new();
+    state.press(F::Y);
+    state.press(F::A);
+    state.press(F::DPadLeft);
+    assert_eq!(state.held_count(), 3);
+    assert_eq!(
+        state.held_functions().collect::<Vec<_>>(),
+        vec![F::A, F::Y, F::DPadLeft]
+    );
+}
+
 // ---------- model (T016) ----------
 
 #[test]
